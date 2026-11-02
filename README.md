@@ -11,12 +11,6 @@ the tree it reads its rows out of is
 [pager-nv](https://novo-lang.org/packages/pager-nv) is what answers the
 requests it makes.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
-
 ## What it is
 
 A SQL statement becomes rows in four passes, and each pass is one
@@ -144,10 +138,9 @@ That program declares `[io]` for its own `println` and nothing else.
 Reading a page from a real file is where an `[fs]` would come from, and
 it would be the caller's, not this package's.
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: sql-engine-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. The tests are the
+specification this engine was written against, and they are where the
+answers above are pinned.
 
 ## What the package contains
 
@@ -254,6 +247,14 @@ for an expression that names no column.
     statement beside the result rather than changing either in place,
     so a caller may hold two engines over one database and know they
     cannot alias (SPEC section 14).
+19. **Two limits bound what a statement can cost.** An expression may
+    nest 1000 levels deep, counting parentheses, subqueries, `NOT` and
+    unary operators together, which is SQLite's limit; a statement that
+    nests deeper stops parsing at that point and `parse` reports an
+    `SeSyntax` error. A `LIKE` or `GLOB` pattern may be 50000 bytes
+    long, and a longer one answers `SeUnsupported` when it is evaluated.
+    Matching a pattern takes time in proportion to the pattern length
+    times the text length at worst, and uses no stack per byte.
 
 ## What is not included
 
@@ -271,9 +272,8 @@ for an expression that names no column.
   and decodes are btree-nv's page format, not SQLite's on-disk format.
   [sqlite-nv](https://novo-lang.org/packages/sqlite-nv) is the package
   that reads a file another program wrote.
-- **SQL comments and quoted identifiers.** See rules 3 and 4. Both are
-  meant to close before 0.1.0, and the two tests that assert their
-  absence are what will change.
+- **SQL comments and quoted identifiers.** See rules 3 and 4. The
+  dialect documented there is the dialect this package lexes.
 
 ## Related packages
 
@@ -295,10 +295,11 @@ for an expression that names no column.
 ## Tests
 
 ```bash
-novo test tests/sqltok_tests.nv     # 12 tests: the tokens and the dialect's words
-novo test tests/sqlast_tests.nv     # 14 tests: the tree, the recovery, the round trip
-novo test tests/sqlplan_tests.nv    # 12 tests: the lowering and the rewrites
-novo test tests/sqlengine_tests.nv  # 19 tests: the step protocol, driven by hand
+novo test tests/sqltok_tests.nv            # 12 tests: the tokens and the dialect's words
+novo test tests/sqlast_tests.nv            # 14 tests: the tree, the recovery, the round trip
+novo test tests/sqlplan_tests.nv           # 12 tests: the lowering and the rewrites
+novo test tests/sqlengine_tests.nv         # 19 tests: the step protocol, driven by hand
+novo test tests/sql_engine_edge_tests.nv   # 125 tests: the engine against a host that answers
 ```
 
 The reference is SQLite: its parser, its planner and its virtual
@@ -309,31 +310,29 @@ changes rather than a behaviour that drifts. `sqlplan_tests.nv` asserts
 that every form lowers and that there is no fallback path.
 `sqlengine_tests.nv` is written the way a host writes: a loop that
 steps, answers what the engine asks for, and steps again. It checks
-that a schema is handed in and never read, that a SELECT asks for its
-root page first and writes nothing, that a feed the engine did not ask
-for is kept rather than refused, and that an empty clock snapshot gives
-NULL rather than a panic.
+that a schema is handed in and never read, that a feed the engine did
+not ask for is kept rather than refused, and that an empty clock
+snapshot gives NULL rather than a panic.
 
-The tests compile today and fail at run, each on the
-`not implemented: sql-engine-nv.<module>.<fn>` panic that is its body.
-That is the expected state of an interface release. They turn green one
-at a time as bodies land.
+`sql_engine_edge_tests.nv` supplies what that suite's host lacks: a
+page store that answers reads, writes and allocations, so a row can be
+inserted and read back. It is where the engine's claims are checked end
+to end — a view answering for its body, a DELETE that writes, a CHECK
+that refuses, the forms rule 1 says are not built — and every table it
+reads starts from one empty leaf, so what a test reads back is the
+engine's own writing and not a fixture's.
 
-## Implementation status
+`sqlengine_tests.nv` prepares against a one-table fixture —
+`t(a INTEGER, b TEXT)` rooted at page 4 — so the four tests that check
+what a prepared statement answers before the first row, which page a
+scan asks for, that a read writes nothing, and that a reset keeps the
+plan all reach the engine rather than a helper's own panic.
 
-| Item | Implemented |
-| --- | --- |
-| `sqltok.lex`, `.keyword`, `.is_keyword`, `.keywords`, `.position`, `.show` | no |
-| `sqlast.parse`, `.parse_tokens`, `.affinity_of`, `.builtins` | no |
-| `sqlast.show_stmt`, `.show_expr`, `.show_select`, `.columns_of` | no |
-| `sqlast.SqlError.message` | no |
-| `sqlplan.lower`, `.optimise`, `.optimise_rules`, `.reorder_joins` | no |
-| `sqlplan.explain`, `.estimate_rows`, `.tables_of`, `.output_columns` | no |
-| `sqlplan.fold_constants`, `.const_value` | no |
-| `sqlengine.open`, `.prepare`, `.step`, `.feed_page`, `.feed_alloc` | no |
-| `sqlengine.schema_new`, `.schema_with_table`, `.schema_table`, `.schema_of` | no |
-| `sqlengine.columns`, `.awaiting`, `.reset`, `.affected`, `.plan_of` | no |
-| `sqlengine.substitute_now`, `.evaluate`, `.compare`, `.apply_affinity` | no |
+The suites run under `novo test`'s leak check. One workaround lives in
+`sqlengine_tests.nv`: `prepared` panics through `give_up`, because a
+panic argument read from an arm local leaks the value its match answers
+under novo 0.20.2 — filed with the toolchain, and recorded in the
+CHANGELOG rather than left to be rediscovered.
 
 ## Licence
 

@@ -28,12 +28,1484 @@
 // behaviour and no way for a caller to know which one ran, so this
 // package does not: `lower` returns a `Plan` for every `Select` it
 // accepts, and the arms below cover the cases novodb falls back on.
-// That is the largest single piece of work the implementation lane
-// inherits, and it is a decision made here rather than discovered
-// there.
 
 use btcell
 use sqlast
+
+// One walk over an expression, gathering what the passes below ask
+// about it: the qualifiers it names, whether it aggregates, and the
+// window calls it carries.  Three questions, one traversal.
+struct Sketch
+    tables: [Str]
+    has_agg: Bool
+    windows: [WindowCall]
+
+// A sketch with nothing in it, which is most arms' answer.
+fn blank() -> Sketch
+    Sketch { tables: [], has_agg: false, windows: [] }
+
+// `Some` expression's sketch; an absent expression contributes
+// nothing.
+fn opt_sketch(o: ?Expr) -> Sketch
+    match o
+        Some(e) => sketch_of(e)
+        None    => blank()
+
+// Two sketches as one.  A qualifier is listed once, because a pass
+// asking whether everything in a predicate belongs to one side reads
+// this list as a set.
+fn merge(a: Sketch, b: Sketch) -> Sketch
+    var tables = list.clone(a.tables)
+    for t in b.tables
+        if not list.contains(tables, t)
+            tables = list.push(tables, t)
+    var windows = list.clone(a.windows)
+    list.append(windows, list.map(b.windows, w => w))
+    Sketch { tables: tables, has_agg: a.has_agg or b.has_agg, windows: windows }
+
+// Every expression in a list, as one sketch.
+fn merge_all(es: [Expr]) -> Sketch
+    var out = blank()
+    for e in es
+        out = merge(out, sketch_of(e))
+    out
+
+// A window call's own spec, plus everything its clauses name.
+fn window_sketch(spec: WindowCall) -> Sketch
+    var out = Sketch { tables: [], has_agg: false, windows: [spec] }
+    out = merge(out, merge_all(spec.args))
+    out = merge(out, merge_all(spec.partition_by))
+    for term in spec.order_by
+        out = merge(out, sketch_of(term.key))
+    out
+
+// The tables a sub-select in an expression reads.  The engine runs one
+// with the same machinery the outer statement uses, so its scans are
+// tables this plan reaches too.
+fn inner_sketch(inner: Select) -> Sketch
+    Sketch { tables: tables_of(lower_select(inner, [])), has_agg: false, windows: [] }
+
+// The one walk.  A sub-select contributes its own scans and nothing
+// else: behind them it is a plan of its own.
+fn sketch_of(e: Expr) -> Sketch
+    match e
+        ExColumn(name)                                    => blank()
+        ExQualified(table, column)                        => Sketch { tables: [table], has_agg: false, windows: [] }
+        ExLiteral(value)                                  => blank()
+        ExAgg(call)                                       => Sketch { tables: [], has_agg: true, windows: [] }
+        ExCompare(op, l, r)                               => merge(sketch_of(l), sketch_of(r))
+        ExIsNull(operand_e, negated)                      => sketch_of(operand_e)
+        ExIsDistinct(l, r, negated)                       => merge(sketch_of(l), sketch_of(r))
+        ExBinop(op, l, r)                                 => merge(sketch_of(l), sketch_of(r))
+        ExLike(operand_e, pattern, escape, negated, glob) => sketch_of(operand_e)
+        ExBetween(operand_e, low, high, negated)          =>
+            merge(merge(sketch_of(operand_e), sketch_of(low)), sketch_of(high))
+        ExIn(operand_e, values, negated)                  => merge(sketch_of(operand_e), merge_all(values))
+        ExInSelect(operand_e, inner, negated)             => merge(sketch_of(operand_e), inner_sketch(inner))
+        ExScalarSelect(inner)                             => inner_sketch(inner)
+        ExExists(inner)                                   => inner_sketch(inner)
+        ExCase(conditions, results, otherwise)            =>
+            merge(merge(merge_all(conditions), merge_all(results)), opt_sketch(otherwise))
+        ExCoalesce(args)                                  => merge_all(args)
+        ExNullif(l, r)                                    => merge(sketch_of(l), sketch_of(r))
+        ExCall(name, args)                                => merge_all(args)
+        ExCast(operand_e, ty)                             => sketch_of(operand_e)
+        ExAnd(l, r)                                       => merge(sketch_of(l), sketch_of(r))
+        ExOr(l, r)                                        => merge(sketch_of(l), sketch_of(r))
+        ExNot(operand_e)                                  => sketch_of(operand_e)
+        ExBitNot(operand_e)                               => sketch_of(operand_e)
+        ExWindow(spec)                                    => window_sketch(spec)
+
+// The expression one item carries, for the walk over the items.
+fn item_expr(it: SelItem) -> Expr
+    match it
+        SiColumn(name)            => ExColumn(name: name)
+        SiAgg(call)               => ExAgg(call: call)
+        SiExpr(value)             => value
+        SiAliased(inner, as_name) => item_expr(inner)
+
+// Every item's expression, as one sketch.
+fn items_sketch(listed: [SelItem]) -> Sketch
+    var out = blank()
+    for it in listed
+        out = merge(out, sketch_of(item_expr(it)))
+    out
+
+// The items a selection projects, whichever of the four shapes the
+// parser recorded.
+fn items_of(sel: Selection) -> [SelItem]
+    match sel
+        SelStar           => []
+        SelColumns(names) =>
+            var out: [SelItem] = list.map(names, n => SiColumn(name: n))
+            out
+        SelAgg(call)      => [SiAgg(call: call)]
+        SelItems(listed)  => list.clone(listed)
+
+// True when the query wrote `*`, which projects nothing of its own.
+fn is_star(sel: Selection) -> Bool
+    match sel
+        SelStar           => true
+        SelColumns(names) => false
+        SelAgg(call)      => false
+        SelItems(listed)  => false
+
+// True when an optional number is present, which an `if` cannot ask on
+// its own.
+fn given_int(n: ?Int) -> Bool
+    match n
+        Some(_) => true
+        None    => false
+
+// A cell's truth for an `if`: SQLite reads a number as false at zero
+// and a string by the number it spells.
+fn cell_truthy(c: btcell.Cell) -> Bool
+    match c
+        CNull        => false
+        CInt(n)      => n != 0
+        CFloat(f)    => f != 0.0
+        CStr(s)      => text_truthy(s)
+        CBlob(bytes) => false
+
+// Text used as a condition is false unless it spells a number and that
+// number is not zero.
+fn text_truthy(s: Str) -> Bool
+    match str.to_float(s)
+        Some(f) => f != 0.0
+        None    => false
+
+// A cell's truth as a number: 1 true, 0 false, -1 unknown.
+fn truth_of(c: btcell.Cell) -> Int
+    if btcell.is_null(c)
+        0 - 1
+    else if cell_truthy(c)
+        1
+    else
+        0
+
+// A truth number as the cell SQLite stores it: NULL, 1 or 0.
+fn truth_cell(t: Int) -> btcell.Cell
+    if t < 0
+        btcell.null_cell()
+    else if t == 1
+        btcell.of_int(1)
+    else
+        btcell.of_int(0)
+
+// A boolean as a truth number.
+fn truth_of_bool(b: Bool) -> Int
+    if b
+        1
+    else
+        0
+
+// SQL's three-valued AND: false wins over unknown, unknown over true.
+fn and_truth(x: Int, y: Int) -> Int
+    if x == 0 or y == 0
+        0
+    else if x < 0 or y < 0
+        0 - 1
+    else
+        1
+
+// SQL's three-valued OR: true wins over unknown, unknown over false.
+fn or_truth(x: Int, y: Int) -> Int
+    if x == 1 or y == 1
+        1
+    else if x < 0 or y < 0
+        0 - 1
+    else
+        0
+
+// An unknown stays unknown under NOT.
+fn not_truth(x: Int) -> Int
+    if x < 0
+        0 - 1
+    else if x == 1
+        0
+    else
+        1
+
+// The order of two integers, as -1, 0 or 1.
+fn compare_ints(x: Int, y: Int) -> Int
+    if x < y
+        0 - 1
+    else if x > y
+        1
+    else
+        0
+
+// The order of two floats, as -1, 0 or 1.
+fn compare_floats(x: Float, y: Float) -> Int
+    if x < y
+        0 - 1
+    else if x > y
+        1
+    else
+        0
+
+// The order of two strings, as -1, 0 or 1.  Byte order, which is the
+// order SQLite's BINARY collation uses.
+fn compare_strs(x: Str, y: Str) -> Int
+    if x < y
+        0 - 1
+    else if x > y
+        1
+    else
+        0
+
+// The order of two blobs, shorter first when one is a prefix of the
+// other.
+fn compare_blobs(xs: [Int], ys: [Int]) -> Int
+    var out = 0
+    var decided = false
+    var i = 0
+    while i < list.len(xs) and i < list.len(ys) and not decided
+        if xs[i] != ys[i]
+            out = compare_ints(xs[i], ys[i])
+            decided = true
+        i = i + 1
+    if decided
+        out
+    else
+        compare_ints(list.len(xs), list.len(ys))
+
+// The bytes of a blob cell, or none.
+fn blob_of(c: btcell.Cell) -> [Int]
+    btcell.as_blob(c) ?? []
+
+// The text of a text cell, or the empty string.
+fn str_of(c: btcell.Cell) -> Str
+    btcell.as_str(c) ?? ""
+
+// True for the two storage classes that answer as numbers.
+fn is_number(c: btcell.Cell) -> Bool
+    btcell.tag(c) == 1 or btcell.tag(c) == 2
+
+// The float a numeric cell holds.  Text is not read here: a comparison
+// between text and a number is a comparison between storage classes,
+// not a conversion.
+fn number_of(c: btcell.Cell) -> ?Float
+    match c
+        CInt(n)   => Some(n as Float)
+        CFloat(f) => Some(f)
+        // cov: skip — order_cells asks number_of only after is_number holds for both cells
+        _         => None
+
+// The value an operand brings to arithmetic, where SQLite does read
+// text that spells a number.
+fn numeric_of(c: btcell.Cell) -> ?Float
+    match c
+        CInt(n)   => Some(n as Float)
+        CFloat(f) => Some(f)
+        CStr(s)   =>
+            match str.to_float(s)
+                Some(f) => Some(f)
+                None    =>
+                    match str.to_int(s)
+                        // cov: skip — str.to_float reads every spelling str.to_int does
+                        Some(n) => Some(n as Float)
+                        None    => None
+        _         => None
+
+// The integer an operand brings to arithmetic, when it is one exactly:
+// an integer cell, or text that spells a whole number.
+fn integer_of(c: btcell.Cell) -> ?Int
+    match c
+        CInt(n) => Some(n)
+        CStr(s) => str.to_int(s)
+        _       => None
+
+// The integer a cell holds and nothing else, for the bitwise arms.
+fn exact_int(c: btcell.Cell) -> ?Int
+    match c
+        CInt(n) => Some(n)
+        _       => None
+
+// SQLite's order between two cells: numbers by value, everything else
+// by storage class and then by value within the class.  The row-facing
+// twin is `sqlengine.compare`, which this module cannot share because
+// the engine imports this one.
+fn order_cells(a: btcell.Cell, b: btcell.Cell) -> Int
+    if is_number(a) and is_number(b)
+        compare_floats(number_of(a) ?? 0.0, number_of(b) ?? 0.0)
+    else
+        let ta = btcell.tag(a)
+        let tb = btcell.tag(b)
+        // Both numbers were ordered by value above, so an equal tag
+        // here is text or a blob and never the numeric classes: that is
+        // why there is no arm for them.
+        match ta
+            _ if ta != tb => compare_ints(ta, tb)
+            3             => compare_strs(str_of(a), str_of(b))
+            4             => compare_blobs(blob_of(a), blob_of(b))
+            _             =>
+                // cov: skip — both callers answer NULL before ordering, and text and blob have arms above
+                0
+
+// A comparison of two constants in SQL's three-valued logic: NULL when
+// either side is, else 1 or 0.
+fn compare_cells(op: CmpOp, a: btcell.Cell, b: btcell.Cell) -> btcell.Cell
+    if btcell.is_null(a) or btcell.is_null(b)
+        btcell.null_cell()
+    else
+        let c = order_cells(a, b)
+        match op
+            OpEq => truth_cell(truth_of_bool(c == 0))
+            OpNe => truth_cell(truth_of_bool(c != 0))
+            OpLt => truth_cell(truth_of_bool(c < 0))
+            OpGt => truth_cell(truth_of_bool(c > 0))
+            OpLe => truth_cell(truth_of_bool(c <= 0))
+            _    => truth_cell(truth_of_bool(c >= 0))
+
+// NULL-safe inequality, which is what `IS DISTINCT FROM` asks.
+fn distinct_cells(a: btcell.Cell, b: btcell.Cell) -> Bool
+    if btcell.is_null(a) and btcell.is_null(b)
+        false
+    else if btcell.is_null(a) or btcell.is_null(b)
+        true
+    else
+        order_cells(a, b) != 0
+
+// `x BETWEEN lo AND hi`, which is `x >= lo AND x <= hi`.
+fn between_cell(x: btcell.Cell, lo: btcell.Cell, hi: btcell.Cell, negated: Bool) -> btcell.Cell
+    var t = and_truth(truth_of(compare_cells(OpGe, x, lo)), truth_of(compare_cells(OpLe, x, hi)))
+    if negated
+        t = not_truth(t)
+    truth_cell(t)
+
+// `x IN (…)` over constants: 1 when one of them equals x, unknown when
+// one of them is NULL and none does, else 0.
+fn in_cell(x: btcell.Cell, values: [btcell.Cell], negated: Bool) -> btcell.Cell
+    var t = 0
+    for v in values
+        let one = truth_of(compare_cells(OpEq, x, v))
+        if one == 1
+            t = 1
+        else if one < 0 and t == 0
+            t = 0 - 1
+    if negated
+        t = not_truth(t)
+    truth_cell(t)
+
+// NULLIF(a, b): NULL when the two are equal, else a.
+fn nullif_cell(a: btcell.Cell, b: btcell.Cell) -> btcell.Cell
+    if truth_of(compare_cells(OpEq, a, b)) == 1
+        btcell.null_cell()
+    else
+        a
+
+// Every expression's constant value, or `None` when one of them is
+// row-dependent.
+fn const_list(es: [Expr]) -> ?[btcell.Cell]
+    var out: [btcell.Cell] = []
+    var ok = true
+    for e in es
+        match const_value(e)
+            Some(v) =>
+                out = list.push(out, v)
+            None    =>
+                ok = false
+    if ok
+        Some(out)
+    else
+        None
+
+// A constant value or, for an absent expression, NULL — which is what
+// a CASE with no ELSE answers.
+fn const_value_or_null(o: ?Expr) -> ?btcell.Cell
+    match o
+        Some(e) => const_value(e)
+        None    => Some(btcell.null_cell())
+
+// COALESCE over constants: the first argument that is not NULL, and
+// NULL when every one is.
+fn coalesce_cell(values: [btcell.Cell]) -> ?btcell.Cell
+    var found = false
+    var out = btcell.null_cell()
+    for v in values
+        if not found and not btcell.is_null(v)
+            out = v
+            found = true
+    Some(out)
+
+// The first condition that is true picks its result; an unknown
+// condition does not.
+fn pick_case(values: [btcell.Cell], results: [btcell.Cell], fallback: btcell.Cell) -> ?btcell.Cell
+    var out = fallback
+    var decided = false
+    var i = 0
+    while i < list.len(values) and i < list.len(results) and not decided
+        if truth_of(values[i]) == 1
+            out = results[i]
+            decided = true
+        i = i + 1
+    Some(out)
+
+// The bytes of a blob as text, one character per byte.
+fn bytes_to_text(bytes: [Int]) -> Str
+    let sb = str.builder_new()
+    for b in bytes
+        str.builder_append_char(sb, b)
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// A cell as text: a string as it stands, a number written out, a blob
+// as its bytes.
+fn text_of(c: btcell.Cell) -> Str
+    match c
+        CStr(s)      => s
+        CInt(n)      => str.from_int(n)
+        CFloat(f)    => str.from_float(f)
+        CBlob(bytes) => bytes_to_text(bytes)
+        // cov: skip — concat_cells answers NULL before it reads either side as text
+        CNull        => ""
+
+// `||` on two constants: the text of each, and NULL when either is.
+fn concat_cells(a: btcell.Cell, b: btcell.Cell) -> ?btcell.Cell
+    if btcell.is_null(a) or btcell.is_null(b)
+        Some(btcell.null_cell())
+    else
+        Some(btcell.of_str(text_of(a) + text_of(b)))
+
+// The five arithmetic operators on two integers.  An answer outside the
+// integer range is a float, which is what SQLite does with an
+// overflowing sum, and a division by zero goes to the runtime to
+// report.
+fn int_cells(op: BinOp, x: Int, y: Int) -> ?btcell.Cell
+    match op
+        BopAdd =>
+            match math.checked_add(x, y)
+                Some(n) => Some(btcell.of_int(n))
+                None    => Some(btcell.of_float(x as Float + y as Float))
+        BopSub =>
+            match math.checked_sub(x, y)
+                Some(n) => Some(btcell.of_int(n))
+                None    => Some(btcell.of_float(x as Float - y as Float))
+        BopMul =>
+            match math.checked_mul(x, y)
+                Some(n) => Some(btcell.of_int(n))
+                None    => Some(btcell.of_float(x as Float * y as Float))
+        BopDiv =>
+            if y == 0
+                None
+            else if y == 0 - 1 and x == math.min_int()
+                Some(btcell.of_float(x as Float / y as Float))
+            else
+                Some(btcell.of_int(x / y))
+        BopMod =>
+            if y == 0
+                None
+            else if y == 0 - 1 and x == math.min_int()
+                Some(btcell.of_int(0))
+            else
+                Some(btcell.of_int(x % y))
+        _      =>
+            // cov: skip — concat and the bitwise operators are dispatched before this
+            None
+
+// The same on floats, which is what a mixed pair or a real operand
+// uses.  A value that is not a number at all, and a division by zero,
+// go to the runtime.
+fn float_cells(op: BinOp, a: btcell.Cell, b: btcell.Cell) -> ?btcell.Cell
+    match numeric_of(a)
+        Some(x) =>
+            match numeric_of(b)
+                Some(y) =>
+                    match op
+                        BopAdd => Some(btcell.of_float(x + y))
+                        BopSub => Some(btcell.of_float(x - y))
+                        BopMul => Some(btcell.of_float(x * y))
+                        BopDiv =>
+                            if y == 0.0
+                                None
+                            else
+                                Some(btcell.of_float(x / y))
+                        _      => None
+                None    => None
+        None    => None
+
+// The bitwise arms, which are defined on integers only.
+fn bit_cells(op: BinOp, a: btcell.Cell, b: btcell.Cell) -> ?btcell.Cell
+    match exact_int(a)
+        Some(x) =>
+            match exact_int(b)
+                Some(y) =>
+                    match op
+                        BopBitAnd => Some(btcell.of_int(x & y))
+                        BopBitOr  => Some(btcell.of_int(x | y))
+                        BopShl    => Some(btcell.of_int(x << y))
+                        _         => Some(btcell.of_int(x >> y))
+                None    => None
+        None    => None
+
+// The arithmetic arms: integers while both sides hold one, floats as
+// soon as one does not.
+fn arith(op: BinOp, a: btcell.Cell, b: btcell.Cell) -> ?btcell.Cell
+    if op == BopConcat
+        concat_cells(a, b)
+    else if op == BopBitAnd or op == BopBitOr or op == BopShl or op == BopShr
+        bit_cells(op, a, b)
+    else
+        match integer_of(a)
+            Some(x) =>
+                match integer_of(b)
+                    Some(y) => int_cells(op, x, y)
+                    None    => float_cells(op, a, b)
+            None    => float_cells(op, a, b)
+
+// Every expression the plan carries, rewritten by `f`.  Both halves of
+// the optimiser run through here so that one traversal serves them.
+fn map_plan(p: Plan, f: fn(Expr) -> Expr) -> Plan
+    match p
+        PScan(table, as_name)                       => p
+        PSubquery(inner, as_name)                   => PSubquery(inner: map_plan(inner, f), as_name: as_name)
+        PJoin(left, joins)                          =>
+            var steps: [JoinStep] = []
+            for j in joins
+                steps = list.push(steps, JoinStep { kind: j.kind, right: map_plan(j.right, f),
+                                                    as_name: j.as_name, on: f(j.on) })
+            PJoin(left: map_plan(left, f), joins: steps)
+        PFilter(input, predicate)                   => PFilter(input: map_plan(input, f), predicate: f(predicate))
+        PAggregate(input, group_by, listed, having) =>
+            PAggregate(input: map_plan(input, f), group_by: group_by,
+                       items: map_items(listed, f), having: map_opt(having, f))
+        PSort(input, order_by)                      => PSort(input: map_plan(input, f), order_by: map_terms(order_by, f))
+        PDistinct(input)                            => PDistinct(input: map_plan(input, f))
+        PLimit(input, limit, offset)                => PLimit(input: map_plan(input, f), limit: limit, offset: offset)
+        PProject(input, listed)                     => PProject(input: map_plan(input, f), items: map_items(listed, f))
+        PWindow(input, calls)                       => PWindow(input: map_plan(input, f), calls: map_calls(calls, f))
+        PSetOp(left, op, all, right)                =>
+            PSetOp(left: map_plan(left, f), op: op, all: all, right: map_plan(right, f))
+        PRecursive(anchor, body, name)              =>
+            PRecursive(anchor: map_plan(anchor, f), body: map_plan(body, f), name: name)
+        PValues(rows)                               => PValues(rows: map_rows(rows, f))
+
+// The value rows with `f` applied to every cell.
+fn map_rows(rows: [[Expr]], f: fn(Expr) -> Expr) -> [[Expr]]
+    var out: [[Expr]] = list.map(rows, r => map_exprs(r, f))
+    out
+
+// An expression list with `f` applied to every element.
+fn map_exprs(es: [Expr], f: fn(Expr) -> Expr) -> [Expr]
+    var out: [Expr] = list.map(es, e => f(e))
+    out
+
+// An item list with `f` applied inside every item.
+fn map_items(listed: [SelItem], f: fn(Expr) -> Expr) -> [SelItem]
+    var out: [SelItem] = list.map(listed, it => map_item(it, f))
+    out
+
+// One item with `f` applied to the expression inside it.
+fn map_item(it: SelItem, f: fn(Expr) -> Expr) -> SelItem
+    match it
+        SiColumn(name)            => it
+        SiAgg(call)               => it
+        SiExpr(value)             => SiExpr(value: f(value))
+        SiAliased(inner, as_name) => SiAliased(item: map_item(inner, f), as_name: as_name)
+
+// Sort terms with `f` applied to every key.
+fn map_terms(terms: [OrderTerm], f: fn(Expr) -> Expr) -> [OrderTerm]
+    var out: [OrderTerm] = list.map(terms, t => OrderTerm { key: f(t.key), descending: t.descending })
+    out
+
+// Window calls with `f` applied to every expression in them.
+fn map_calls(calls: [WindowCall], f: fn(Expr) -> Expr) -> [WindowCall]
+    var out: [WindowCall] = []
+    for c in calls
+        out = list.push(out, WindowCall { name: c.name, args: map_exprs(c.args, f),
+                                          partition_by: map_exprs(c.partition_by, f),
+                                          order_by: map_terms(c.order_by, f), frame: c.frame })
+    out
+
+// An optional expression with `f` applied, when it is there.
+fn map_opt(o: ?Expr, f: fn(Expr) -> Expr) -> ?Expr
+    match o
+        Some(e) => Some(f(e))
+        None    => None
+
+// The plan with every child rewritten by `f`.  The statistics ride
+// along because one of the passes that recurses this way needs them
+// and a lambda would have to capture them.
+fn map_children(p: Plan, f: fn(Plan, [TableStats]) -> Plan, stats: [TableStats]) -> Plan
+    match p
+        PScan(table, as_name)                       => p
+        PSubquery(inner, as_name)                   => PSubquery(inner: f(inner, stats), as_name: as_name)
+        PJoin(left, joins)                          =>
+            var steps: [JoinStep] = []
+            for j in joins
+                steps = list.push(steps, JoinStep { kind: j.kind, right: f(j.right, stats),
+                                                    as_name: j.as_name, on: j.on })
+            PJoin(left: f(left, stats), joins: steps)
+        PFilter(input, predicate)                   => PFilter(input: f(input, stats), predicate: predicate)
+        PAggregate(input, group_by, listed, having) =>
+            PAggregate(input: f(input, stats), group_by: group_by, items: listed, having: having)
+        PSort(input, order_by)                      => PSort(input: f(input, stats), order_by: order_by)
+        PDistinct(input)                            => PDistinct(input: f(input, stats))
+        PLimit(input, limit, offset)                => PLimit(input: f(input, stats), limit: limit, offset: offset)
+        PProject(input, listed)                     => PProject(input: f(input, stats), items: listed)
+        PWindow(input, calls)                       => PWindow(input: f(input, stats), calls: calls)
+        PSetOp(left, op, all, right)                =>
+            PSetOp(left: f(left, stats), op: op, all: all, right: f(right, stats))
+        PRecursive(anchor, body, name)              =>
+            PRecursive(anchor: f(anchor, stats), body: f(body, stats), name: name)
+        PValues(rows)                               => p
+
+// The CTE binding of this name, or `None` when the name is a table.
+fn cte_named(ctes: [Cte], name: Str) -> ?Cte
+    var out: ?Cte = None
+    for c in ctes
+        if c.name == name
+            out = Some(c)
+    out
+
+// The scope a nested SELECT resolves its FROM against: its own WITH
+// bindings when it wrote any, else the scope it stands in.
+fn scope_for(q: Select, outer: [Cte]) -> [Cte]
+    if list.len(q.ctes) > 0
+        list.clone(q.ctes)
+    else
+        list.clone(outer)
+
+// The same scope without one binding, so a recursive CTE's body does
+// not resolve its own name back to itself.
+fn scope_without(ctes: [Cte], name: Str) -> [Cte]
+    var out: [Cte] = []
+    for c in ctes
+        if c.name != name
+            out = list.push(out, c)
+    out
+
+// The anchor of a recursive CTE: its first SELECT without the tail and
+// without the arms, which are the body's.
+fn anchor_of(q: Select) -> Select
+    Select { from: q.from, as_name: q.as_name, joins: q.joins,
+             distinct: q.distinct, selection: q.selection,
+             where_clause: q.where_clause, group_by: q.group_by,
+             having: q.having, order_by: [], limit: None, offset: None,
+             ctes: [], set_arms: [] }
+
+// One CTE binding as a plan.  A recursive one splits into the anchor
+// and the step that runs to a fixed point.
+fn lower_cte(c: Cte, scope: [Cte]) -> Plan
+    let inner = scope_without(scope, c.name)
+    if c.recursive and list.len(c.body.set_arms) > 0
+        let arms = c.body.set_arms
+        PRecursive(anchor: lower_select(anchor_of(c.body), inner),
+                   body: lower_select(arms[0].select, inner),
+                   name: c.name)
+    else
+        lower_select(c.body, inner)
+
+// A FROM item as a plan: a base table, a CTE binding, or a sub-select.
+//
+// An empty name is a SELECT that wrote no FROM, and SQL says that
+// reads one row with no columns.  `PValues` is that row, and it names
+// no table, so nothing downstream tries to open a page for it.
+fn lower_source(src: Source, scope: [Cte], as_name: Str) -> Plan
+    match src
+        SrcTable(name)   =>
+            if name == ""
+                PValues(rows: [[]])
+            else
+                match cte_named(scope, name)
+                    Some(c) => PSubquery(inner: lower_cte(c, scope), as_name: as_name)
+                    None    => PScan(table: name, as_name: as_name)
+        SrcSelect(inner) => PSubquery(inner: lower_select(inner, scope), as_name: as_name)
+
+// The name a `USING` clause means by "the side joined so far".
+fn source_name(src: Source) -> Str
+    match src
+        SrcTable(name)   => name
+        SrcSelect(inner) => ""
+
+// The `ON` a `USING (col, …)` stands for: this column equal on both
+// sides, and-ed across the list.
+fn using_predicate(cols: [Str], left: Str, right: Str) -> Expr
+    var out = ExCompare(op: OpEq, lhs: ExLiteral(value: btcell.of_int(1)),
+                        rhs: ExLiteral(value: btcell.of_int(1)))
+    var first = true
+    for c in cols
+        let pair = ExCompare(op: OpEq, lhs: ExQualified(table: left, column: c),
+                             rhs: ExQualified(table: right, column: c))
+        if first
+            out = pair
+            first = false
+        else
+            out = ExAnd(lhs: out, rhs: pair)
+    out
+
+// One step per joined source, in the order written.
+fn lower_joins(joins: [Join], scope: [Cte], from: Source) -> [JoinStep]
+    var steps: [JoinStep] = []
+    var last = from
+    for j in joins
+        let called = j.as_name ?? ""
+        var on = j.on
+        if list.len(j.using) > 0
+            on = using_predicate(j.using, source_name(last), called)
+        steps = list.push(steps, JoinStep { kind: j.kind, right: lower_source(j.source, scope, called),
+                                            as_name: called, on: on })
+        last = j.source
+    steps
+
+// The set-operation chain a compound SELECT stands for, left to right.
+fn apply_compound(q: Select, core: Plan) -> Plan
+    var out = core
+    for arm in q.set_arms
+        out = PSetOp(left: out, op: arm.op, all: arm.all, right: lower_select(arm.select, q.ctes))
+    out
+
+// One SELECT as a plan, in SQL's evaluation order.
+fn lower_select(q: Select, outer: [Cte]) -> Plan
+    let scope = scope_for(q, outer)
+    var core = lower_source(q.from, scope, q.as_name ?? "")
+    if list.len(q.joins) > 0
+        core = PJoin(left: core, joins: lower_joins(q.joins, scope, q.from))
+    match q.where_clause
+        Some(w) =>
+            core = PFilter(input: core, predicate: w)
+        None    => ()
+    let listed = items_of(q.selection)
+    let sketch = items_sketch(listed)
+    var aggregate = list.len(q.group_by) > 0 or sketch.has_agg
+    match q.having
+        Some(_) =>
+            aggregate = true
+        None    => ()
+    if aggregate
+        core = PAggregate(input: core, group_by: q.group_by, items: listed, having: q.having)
+    if list.len(sketch.windows) > 0
+        core = PWindow(input: core, calls: sketch.windows)
+    // A set operation compares whole rows, so the chain's first side has
+    // to be narrowed to the select list exactly as every arm already is;
+    // the projection at the top of this function is above the chain and
+    // cannot do it.
+    var first = core
+    if list.len(q.set_arms) > 0 and not is_star(q.selection) and not aggregate
+        first = PProject(input: core, items: listed)
+    var out = apply_compound(q, first)
+    if list.len(q.order_by) > 0
+        out = PSort(input: out, order_by: q.order_by)
+    if q.distinct
+        out = PDistinct(input: out)
+    if given_int(q.limit) or given_int(q.offset)
+        out = PLimit(input: out, limit: q.limit, offset: q.offset)
+    // An aggregate carries the select list already and answers those
+    // items itself, so a projection above it would compute them twice.
+    if not is_star(q.selection) and not aggregate
+        out = PProject(input: out, items: listed)
+    out
+
+// The conjuncts a predicate is the AND of.
+fn conjuncts_of(e: Expr, var out: [Expr])
+    match e
+        ExAnd(l, r) =>
+            conjuncts_of(l, var out)
+            conjuncts_of(r, var out)
+        _           =>
+            out = list.push(out, e)
+
+// The conjuncts as one predicate, or `None` when there are none.
+fn and_of(parts: [Expr]) -> ?Expr
+    var out: ?Expr = None
+    for part in parts
+        match out
+            Some(prev) =>
+                out = Some(ExAnd(lhs: prev, rhs: part))
+            None       =>
+                out = Some(part)
+    out
+
+// True when every name in `needles` is one of `haystack`'s.
+fn all_in(haystack: [Str], needles: [Str]) -> Bool
+    var out = true
+    for n in needles
+        if not list.contains(haystack, n)
+            out = false
+    out
+
+// True when every step is an inner join, which is what makes a
+// predicate safe to move to the side it constrains: an outer join's
+// preserved side would lose rows.
+fn all_inner(joins: [JoinStep]) -> Bool
+    var out = true
+    for j in joins
+        if j.kind != JkInner
+            out = false
+    out
+
+// The filter above an inner join, split into conjuncts and each moved
+// to the side it constrains.  A conjunct naming no table, or one
+// spanning both sides, stays where it is.
+fn push_into_join(left: Plan, joins: [JoinStep], predicate: Expr) -> Plan
+    if list.len(joins) == 0 or not all_inner(joins)
+        PFilter(input: PJoin(left: left, joins: joins), predicate: predicate)
+    else
+        let last = list.len(joins) - 1
+        let last_step = joins[last]
+        let left_tables = tables_of(left)
+        let right_tables = tables_of(last_step.right)
+        var parts: [Expr] = []
+        conjuncts_of(predicate, var parts)
+        var to_left: [Expr] = []
+        var to_right: [Expr] = []
+        var kept: [Expr] = []
+        for part in parts
+            let named = sketch_of(part).tables
+            if list.len(named) == 0
+                kept = list.push(kept, part)
+            else if all_in(left_tables, named)
+                to_left = list.push(to_left, part)
+            else if all_in(right_tables, named)
+                to_right = list.push(to_right, part)
+            else
+                kept = list.push(kept, part)
+        var under = left
+        match and_of(to_left)
+            Some(e) =>
+                under = PFilter(input: under, predicate: e)
+            None    => ()
+        var steps: [JoinStep] = []
+        var i = 0
+        for step in joins
+            var step_right = step.right
+            if i == last
+                match and_of(to_right)
+                    Some(e) =>
+                        step_right = PFilter(input: step_right, predicate: e)
+                    None    => ()
+            steps = list.push(steps, JoinStep { kind: step.kind, right: step_right,
+                                                as_name: step.as_name, on: step.on })
+            i = i + 1
+        match and_of(kept)
+            Some(e) => PFilter(input: PJoin(left: under, joins: steps), predicate: e)
+            None    => PJoin(left: under, joins: steps)
+
+// True when every column the predicate names is a grouping key, which
+// is what makes it answerable before the grouping rather than after.
+fn all_columns_grouped(e: Expr, group_by: [Str]) -> Bool
+    let names = sqlast.columns_of(e)
+    var out = true
+    for n in names
+        if not list.contains(group_by, n)
+            out = false
+    out
+
+// The filter above a GROUP BY moved under it.  The move is safe
+// exactly when the predicate names only grouping keys and the group
+// has no HAVING the filter would run ahead of.
+fn push_into_group(under: Plan, group_by: [Str], listed: [SelItem], having: ?Expr,
+                   predicate: Expr) -> Plan
+    var movable = all_columns_grouped(predicate, group_by)
+    match having
+        Some(_) =>
+            movable = false
+        None    => ()
+    if movable
+        PAggregate(input: PFilter(input: under, predicate: predicate), group_by: group_by,
+                   items: listed, having: having)
+    else
+        PFilter(input: PAggregate(input: under, group_by: group_by, items: listed, having: having),
+                predicate: predicate)
+
+// The node-level half of the pushdown: a filter the pass above has
+// already given rewritten children to.
+fn push_node(p: Plan) -> Plan
+    match p
+        PFilter(input, predicate) =>
+            match input
+                PJoin(left, joins)                          => push_into_join(left, joins, predicate)
+                PAggregate(under, group_by, listed, having) =>
+                    push_into_group(under, group_by, listed, having, predicate)
+                _                                           => p
+        _                         => p
+
+// A filter above a join or a GROUP BY moved down to the node it
+// constrains, when every column it names belongs there.
+fn push_in(p: Plan, stats: [TableStats]) -> Plan
+    push_node(map_children(p, push_in, stats))
+
+// The node a filter becomes once its predicate is known: its input
+// when the predicate is true, and no rows when it is false or NULL.
+fn filter_or_none(input: Plan, predicate: Expr) -> Plan
+    match const_value(predicate)
+        Some(v) =>
+            if cell_truthy(v)
+                input
+            else
+                PLimit(input: input, limit: Some(0), offset: None)
+        None    => PFilter(input: input, predicate: predicate)
+
+// A limit with neither bound is the identity, so it goes.
+fn limit_or_none(input: Plan, limit: ?Int, offset: ?Int) -> Plan
+    var identity = false
+    match limit
+        Some(_) => ()
+        None    =>
+            match offset
+                Some(_) => ()
+                None    =>
+                    identity = true
+    if identity
+        input
+    else
+        PLimit(input: input, limit: limit, offset: offset)
+
+// The node-level half of the pruning above.
+fn prune_node(p: Plan) -> Plan
+    match p
+        PFilter(input, predicate)    => filter_or_none(input, predicate)
+        PLimit(input, limit, offset) => limit_or_none(input, limit, offset)
+        _                            => p
+
+// Constant-true filters elided and identity limits dropped, bottom-up
+// so that a parent sees an already-pruned child.
+fn prune_in(p: Plan, stats: [TableStats]) -> Plan
+    prune_node(map_children(p, prune_in, stats))
+
+// The steps ordered by the size of the side each brings in, smallest
+// first; a selection sort keeps the order stable when two sides are
+// equal.
+fn sort_steps(steps: [JoinStep], stats: [TableStats]) -> [JoinStep]
+    var remaining = list.clone(steps)
+    var out: [JoinStep] = []
+    while list.len(remaining) > 0
+        var best = 0
+        for i in 1..list.len(remaining)
+            let here = remaining[i]
+            let there = remaining[best]
+            if estimate_rows(here.right, stats) < estimate_rows(there.right, stats)
+                best = i
+        let chosen = remaining[best]
+        out = list.push(out, chosen)
+        remaining = without_index(remaining, best)
+    out
+
+// The same list without one element.
+fn without_index(steps: [JoinStep], drop: Int) -> [JoinStep]
+    var out: [JoinStep] = []
+    var i = 0
+    for step in steps
+        if i != drop
+            out = list.push(out, step)
+        i = i + 1
+    out
+
+// The node-level half of the reordering above.
+fn reorder_node(p: Plan, stats: [TableStats]) -> Plan
+    match p
+        PJoin(left, joins) =>
+            if list.len(joins) > 1 and all_inner(joins)
+                PJoin(left: left, joins: sort_steps(joins, stats))
+            else
+                p
+        _                  => p
+
+// The join chains reordered by estimated size, smallest side first.
+fn reorder_in(p: Plan, stats: [TableStats]) -> Plan
+    reorder_node(map_children(p, reorder_in, stats), stats)
+
+// The rows a table is assumed to have when no statistics cover it.
+fn nominal_rows() -> Int
+    1000
+
+// The statistics entry for a table, or `None` when ANALYZE never ran.
+fn stats_of(stats: [TableStats], table: Str) -> ?TableStats
+    var out: ?TableStats = None
+    for s in stats
+        if s.table == table
+            out = Some(s)
+    out
+
+// A count that is never below one: an estimate of zero makes every
+// plan look free.
+fn at_least_one(n: Int) -> Int
+    if n < 1
+        1
+    else
+        n
+
+// The smaller of two counts.
+fn smaller(a: Int, b: Int) -> Int
+    if a < b
+        a
+    else
+        b
+
+// The indent a depth is rendered at, two spaces per level.
+fn indent_of(depth: Int) -> Str
+    var out = ""
+    var i = 0
+    while i < depth
+        out = out + "  "
+        i = i + 1
+    out
+
+// The join kind as EXPLAIN names it.
+fn join_kind_text(kind: JoinKind) -> Str
+    match kind
+        JkInner => "INNER"
+        JkLeft  => "LEFT"
+        JkRight => "RIGHT"
+        JkFull  => "FULL"
+
+// The set operator as EXPLAIN names it.
+fn set_op_text(op: SetOp) -> Str
+    match op
+        SoUnion     => "Union"
+        SoIntersect => "Intersect"
+        SoExcept    => "Except"
+
+// The item as SQL text, which is also the column name SQLite gives it.
+fn item_text(it: SelItem) -> Str
+    match it
+        SiColumn(name)            => name
+        // cov: skip — no projection is built above an aggregate
+        SiAgg(call)               => sqlast.show_expr(ExAgg(call: call))
+        SiExpr(value)             => sqlast.show_expr(value)
+        SiAliased(inner, as_name) => item_text(inner) + " AS " + as_name
+
+// The item list as SQL text.
+fn items_text(listed: [SelItem]) -> Str
+    var parts: [Str] = list.map(listed, it => item_text(it))
+    str.join(parts, ", ")
+
+// The sort terms as SQL text.
+fn terms_text(terms: [OrderTerm]) -> Str
+    var parts: [Str] = []
+    for t in terms
+        var one = sqlast.show_expr(t.key)
+        if t.descending
+            one = one + " DESC"
+        parts = list.push(parts, one)
+    str.join(parts, ", ")
+
+// One node's line, without its indent.
+fn node_text(p: Plan) -> Str
+    match p
+        PScan(table, as_name)                       =>
+            var out = "Scan " + table
+            if as_name != ""
+                out = out + " AS " + as_name
+            out
+        PSubquery(inner, as_name)                   =>
+            var out = "Subquery"
+            if as_name != ""
+                out = out + " AS " + as_name
+            out
+        PJoin(left, joins)                          =>
+            var parts: [Str] = list.map(joins, j => join_kind_text(j.kind) + " JOIN on " + sqlast.show_expr(j.on))
+            "Join [" + str.join(parts, "; ") + "]"
+        PFilter(input, predicate)                   => "Filter " + sqlast.show_expr(predicate)
+        PAggregate(input, group_by, listed, having) =>
+            var out = "Aggregate"
+            if list.len(group_by) > 0
+                out = out + " by " + str.join(group_by, ", ")
+            match having
+                Some(h) =>
+                    out = out + " having " + sqlast.show_expr(h)
+                None    => ()
+            out
+        PSort(input, order_by)                      => "Sort by " + terms_text(order_by)
+        PDistinct(input)                            => "Distinct"
+        PLimit(input, limit, offset)                =>
+            var out = "Limit"
+            match limit
+                Some(n) =>
+                    out = out + " " + str.from_int(n)
+                None    => ()
+            match offset
+                Some(n) =>
+                    out = out + " offset " + str.from_int(n)
+                None    => ()
+            out
+        PProject(input, listed)                     => "Project " + items_text(listed)
+        PWindow(input, calls)                       =>
+            var parts: [Str] = list.map(calls, c => c.name)
+            "Window " + str.join(parts, ", ")
+        PSetOp(left, op, all, right)                =>
+            var out = set_op_text(op)
+            if all
+                out = out + " ALL"
+            out
+        PRecursive(anchor, body, name)              => "Recursive " + name
+        PValues(rows)                               => "Values (" + str.from_int(list.len(rows)) + " rows)"
+
+// The plans this node reads, in the order it reads them.
+fn children_of(p: Plan) -> [Plan]
+    match p
+        PScan(table, as_name)                       => []
+        PSubquery(inner, as_name)                   => [inner]
+        PJoin(left, joins)                          =>
+            var out: [Plan] = [left]
+            list.append(out, list.map(joins, j => j.right))
+            out
+        PFilter(input, predicate)                   => [input]
+        PAggregate(input, group_by, listed, having) => [input]
+        PSort(input, order_by)                      => [input]
+        PDistinct(input)                            => [input]
+        PLimit(input, limit, offset)                => [input]
+        PProject(input, listed)                     => [input]
+        PWindow(input, calls)                       => [input]
+        PSetOp(left, op, all, right)                => [left, right]
+        PRecursive(anchor, body, name)              => [anchor, body]
+        PValues(rows)                               => []
+
+// Append this node's line and its children's, one per line.
+fn explain_into(p: Plan, depth: Int, var out: [Str])
+    out = list.push(out, indent_of(depth) + node_text(p))
+    for child in children_of(p)
+        explain_into(child, depth + 1, var out)
+
+// The column names a table's schema records.
+fn columns_for(schema: [ColumnsOf], table: Str) -> [Str]
+    var out: [Str] = []
+    for entry in schema
+        if entry.table == table
+            out = list.clone(entry.columns)
+    out
+
+// The name one item gives its column: the alias when it wrote one, the
+// expression text otherwise, which is SQLite's own rule.
+fn column_text(it: SelItem) -> Str
+    match it
+        SiColumn(name)            => name
+        SiAgg(call)               => sqlast.show_expr(ExAgg(call: call))
+        SiExpr(value)             => sqlast.show_expr(value)
+        SiAliased(inner, as_name) => as_name
+
+// The column names an item list answers with.
+fn column_names(listed: [SelItem]) -> [Str]
+    var out: [Str] = list.map(listed, it => column_text(it))
+    out
+
+// The columns a `VALUES` row carries: one per expression in its first
+// row, named by the expression text SQLite would copy.
+fn values_columns(rows: [[Expr]]) -> [Str]
+    if list.len(rows) == 0
+        []
+    else
+        var out: [Str] = list.map(rows[0], e => sqlast.show_expr(e))
+        out
+
+// The column names a node answers with, resolved against the schema.
+fn output_of(p: Plan, schema: [ColumnsOf]) -> [Str]
+    match p
+        PScan(table, as_name)                       => columns_for(schema, table)
+        PSubquery(inner, as_name)                   => output_of(inner, schema)
+        PJoin(left, joins)                          =>
+            // A join's rows carry the right side's columns beside the
+            // left's, which is the order the executor concatenates
+            // them in.  Answering with the left's names alone is the
+            // one answer that makes `prepare` refuse a name the
+            // executor would have found — `SELECT c FROM t JOIN u` —
+            // so the right sides go in here.
+            var out = output_of(left, schema)
+            for j in joins
+                let both = list.concat(out, output_of(j.right, schema))
+                out = both[:]
+            out
+        PFilter(input, predicate)                   => output_of(input, schema)
+        PAggregate(input, group_by, listed, having) => column_names(listed)
+        PSort(input, order_by)                      => output_of(input, schema)
+        PDistinct(input)                            => output_of(input, schema)
+        PLimit(input, limit, offset)                => output_of(input, schema)
+        PProject(input, listed)                     => column_names(listed)
+        PWindow(input, calls)                       => output_of(input, schema)
+        PSetOp(left, op, all, right)                => output_of(left, schema)
+        PRecursive(anchor, body, name)              => output_of(anchor, schema)
+        PValues(rows)                               => values_columns(rows)
+
+// Every base table this plan reaches, in first-touch order.  A
+// sub-select in an expression is a plan of its own and is reached when
+// its own scans run, so it is not collected here.
+fn collect_tables(p: Plan, var out: [Str])
+    match p
+        PScan(table, as_name)                       => add_table(var out, table)
+        PSubquery(inner, as_name)                   => collect_tables(inner, var out)
+        PJoin(left, joins)                          =>
+            collect_tables(left, var out)
+            for j in joins
+                collect_tables(j.right, var out)
+        PFilter(input, predicate)                   => collect_tables(input, var out)
+        PAggregate(input, group_by, listed, having) => collect_tables(input, var out)
+        PSort(input, order_by)                      => collect_tables(input, var out)
+        PDistinct(input)                            => collect_tables(input, var out)
+        PLimit(input, limit, offset)                => collect_tables(input, var out)
+        PProject(input, listed)                     => collect_tables(input, var out)
+        PWindow(input, calls)                       => collect_tables(input, var out)
+        PSetOp(left, op, all, right)                =>
+            collect_tables(left, var out)
+            collect_tables(right, var out)
+        PRecursive(anchor, body, name)              =>
+            collect_tables(anchor, var out)
+            // The body's scan of the CTE's own name is the recursion
+            // and not a base table, so `prepare` must not go looking
+            // for it in the schema.
+            var inner: [Str] = []
+            collect_tables(body, var inner)
+            for t in inner
+                if t != name
+                    add_table(var out, t)
+        PValues(rows)                               => ()
+
+// The name appended once, so a table joined twice is listed once.
+fn add_table(var out: [Str], name: Str)
+    if not list.contains(out, name)
+        out = list.push(out, name)
+
+// The negated comparison that means the opposite of this one.
+fn flip_op(op: CmpOp) -> CmpOp
+    match op
+        OpEq => OpNe
+        OpNe => OpEq
+        OpLt => OpGe
+        OpGt => OpLe
+        OpLe => OpGt
+        OpGe => OpLt
+
+// Push a `NOT` down onto a predicate that has a negated form, and
+// leave it standing otherwise.
+fn negate_expr(inner: Expr) -> Expr
+    match inner
+        ExNot(operand_e)          => operand_e
+        ExCompare(op, l, r)       => ExCompare(op: flip_op(op), lhs: l, rhs: r)
+        ExIsNull(o, n)            => ExIsNull(operand: o, negated: not n)
+        ExIsDistinct(l, r, n)     => ExIsDistinct(lhs: l, rhs: r, negated: not n)
+        ExLike(o, p, esc, n, g)   => ExLike(operand: o, pattern: p, escape: esc, negated: not n, glob: g)
+        ExBetween(o, lo, hi, n)   => ExBetween(operand: o, low: lo, high: hi, negated: not n)
+        ExIn(o, vals, n)          => ExIn(operand: o, values: vals, negated: not n)
+        ExInSelect(o, inner_s, n) => ExInSelect(operand: o, inner: inner_s, negated: not n)
+        _                         => ExNot(operand: inner)
+
+// The terms a chain of `OR`s is the disjunction of.
+fn or_terms(e: Expr, var out: [Expr])
+    match e
+        ExOr(l, r) =>
+            or_terms(l, var out)
+            or_terms(r, var out)
+        _          =>
+            out = list.push(out, e)
+
+// True when the expression is a constant, which is what pins one side
+// of an `IN` list.
+fn is_literal(e: Expr) -> Bool
+    match const_value(e)
+        Some(_) => true
+        None    => false
+
+// The `IN` a list of equalities over one column stands for, or `None`
+// when the terms are anything else.
+fn in_shape(terms: [Expr]) -> ?Expr
+    var operand: ?Expr = None
+    var values: [Expr] = []
+    var ok = true
+    for t in terms
+        match t
+            ExCompare(op, l, r) =>
+                if op == OpEq and is_literal(r)
+                    match operand
+                        Some(prev) =>
+                            if prev == l
+                                values = list.push(values, r)
+                            else
+                                ok = false
+                        None       =>
+                            operand = Some(l)
+                            values = list.push(values, r)
+                else
+                    ok = false
+            _                   =>
+                ok = false
+    if ok and list.len(values) == list.len(terms)
+        match operand
+            Some(o) => Some(ExIn(operand: o, values: values, negated: false))
+            // cov: skip — the only caller passes more than two terms, so the operand is always set
+            None    => None
+    else
+        None
+
+// `a = 1 OR a = 2 OR a = 3` as `a IN (1, 2, 3)`.  A chain of two is
+// left alone, so that the rewrite never has to see through its own
+// answer when it is applied bottom-up.
+fn or_to_in(l: Expr, r: Expr) -> Expr
+    var terms: [Expr] = []
+    or_terms(l, var terms)
+    or_terms(r, var terms)
+    if list.len(terms) > 2
+        match in_shape(terms)
+            Some(e) => e
+            None    => ExOr(lhs: l, rhs: r)
+    else
+        ExOr(lhs: l, rhs: r)
+
+// `a >= 1 AND a <= 9` as `a BETWEEN 1 AND 9`.  Only the inclusive
+// pair, because BETWEEN is inclusive and `>` is not.
+fn range_or_pair(l: Expr, r: Expr) -> Expr
+    match l
+        ExCompare(op_l, col_l, low) =>
+            match r
+                ExCompare(op_r, col_r, high) =>
+                    if op_l == OpGe and op_r == OpLe and col_l == col_r
+                        ExBetween(operand: col_l, low: low, high: high, negated: false)
+                    else
+                        ExAnd(lhs: l, rhs: r)
+                _                            => ExAnd(lhs: l, rhs: r)
+        _                           => ExAnd(lhs: l, rhs: r)
+
+// The expression-level rules, applied bottom-up so that each one sees
+// its operands already rewritten.
+fn rule_expr(e: Expr) -> Expr
+    match e
+        ExNot(operand_e)           =>
+            let inner = rule_expr(operand_e)
+            negate_expr(inner)
+        ExOr(l, r)                 =>
+            or_to_in(rule_expr(l), rule_expr(r))
+        ExAnd(l, r)                =>
+            range_or_pair(rule_expr(l), rule_expr(r))
+        ExCompare(op, l, r)        => ExCompare(op: op, lhs: rule_expr(l), rhs: rule_expr(r))
+        ExBinop(op, l, r)          => ExBinop(op: op, lhs: rule_expr(l), rhs: rule_expr(r))
+        ExIsDistinct(l, r, n)      => ExIsDistinct(lhs: rule_expr(l), rhs: rule_expr(r), negated: n)
+        ExBetween(o, lo, hi, n)    => ExBetween(operand: rule_expr(o), low: rule_expr(lo), high: rule_expr(hi), negated: n)
+        ExIn(o, vals, n)           => ExIn(operand: rule_expr(o), values: map_exprs(vals, rule_expr), negated: n)
+        ExIsNull(o, n)             => ExIsNull(operand: rule_expr(o), negated: n)
+        ExLike(o, p, esc, n, g)    => ExLike(operand: rule_expr(o), pattern: p, escape: esc, negated: n, glob: g)
+        ExNullif(l, r)             => ExNullif(lhs: rule_expr(l), rhs: rule_expr(r))
+        ExCoalesce(args)           => ExCoalesce(args: map_exprs(args, rule_expr))
+        ExCall(name, args)         => ExCall(name: name, args: map_exprs(args, rule_expr))
+        ExCast(o, ty)              => ExCast(operand: rule_expr(o), ty: ty)
+        ExBitNot(o)                => ExBitNot(operand: rule_expr(o))
+        ExCase(cs, rs, otherwise)  => ExCase(conditions: map_exprs(cs, rule_expr),
+                                            results: map_exprs(rs, rule_expr),
+                                            otherwise: map_opt(otherwise, rule_expr))
+        ExInSelect(o, inner, n)    => ExInSelect(operand: rule_expr(o), inner: inner, negated: n)
+        ExAgg(call)                => e
+        ExColumn(name)             => e
+        ExQualified(table, column) => e
+        ExLiteral(value)           => e
+        ExScalarSelect(inner)      => e
+        ExExists(inner)            => e
+        ExWindow(spec)             => e
+
+// A binary operation over two expressions, when neither names a
+// column.
+fn bin_op(op: BinOp, l: Expr, r: Expr) -> ?btcell.Cell
+    match const_value(l)
+        Some(a) =>
+            match const_value(r)
+                Some(b) => arith(op, a, b)
+                None    => None
+        None    => None
+
+// A comparison of two expressions, when neither names a column.
+fn cmp_op(op: CmpOp, l: Expr, r: Expr) -> ?btcell.Cell
+    match const_value(l)
+        Some(a) =>
+            match const_value(r)
+                Some(b) => Some(compare_cells(op, a, b))
+                None    => None
+        None    => None
+
+// `AND` and `OR` over two expressions; `is_and` picks which.
+fn logic_op(l: Expr, r: Expr, is_and: Bool) -> ?btcell.Cell
+    match const_value(l)
+        Some(a) =>
+            match const_value(r)
+                Some(b) =>
+                    if is_and
+                        Some(truth_cell(and_truth(truth_of(a), truth_of(b))))
+                    else
+                        Some(truth_cell(or_truth(truth_of(a), truth_of(b))))
+                None    => None
+        None    => None
+
+// `IS NULL` / `IS NOT NULL` over one expression.
+fn null_test(e: Expr, negated: Bool) -> ?btcell.Cell
+    match const_value(e)
+        Some(a) =>
+            var answer = btcell.is_null(a)
+            if negated
+                answer = not answer
+            Some(truth_cell(truth_of_bool(answer)))
+        None    => None
+
+// `IS DISTINCT FROM` over two expressions.
+fn distinct_test(l: Expr, r: Expr, negated: Bool) -> ?btcell.Cell
+    match const_value(l)
+        Some(a) =>
+            match const_value(r)
+                Some(b) =>
+                    var answer = distinct_cells(a, b)
+                    if negated
+                        answer = not answer
+                    Some(truth_cell(truth_of_bool(answer)))
+                None    => None
+        None    => None
+
+// `BETWEEN` over three expressions.
+fn between_test(o: Expr, lo: Expr, hi: Expr, negated: Bool) -> ?btcell.Cell
+    match const_value(o)
+        Some(x) =>
+            match const_value(lo)
+                Some(low) =>
+                    match const_value(hi)
+                        Some(high) => Some(between_cell(x, low, high, negated))
+                        None       => None
+                None      => None
+        None    => None
+
+// `IN (…)` over a list of expressions.
+fn in_test(o: Expr, values: [Expr], negated: Bool) -> ?btcell.Cell
+    match const_value(o)
+        Some(x) =>
+            match const_list(values)
+                Some(vs) => Some(in_cell(x, vs, negated))
+                None     => None
+        None    => None
+
+// The expression with every sub-expression folded and this node left
+// as it was, which is the arm a row-dependent expression takes.
+fn fold_children(e: Expr) -> Expr
+    match e
+        ExBinop(op, l, r)          => ExBinop(op: op, lhs: fold_constants(l), rhs: fold_constants(r))
+        ExCompare(op, l, r)        => ExCompare(op: op, lhs: fold_constants(l), rhs: fold_constants(r))
+        ExAnd(l, r)                => ExAnd(lhs: fold_constants(l), rhs: fold_constants(r))
+        ExOr(l, r)                 => ExOr(lhs: fold_constants(l), rhs: fold_constants(r))
+        ExNot(operand_e)           => ExNot(operand: fold_constants(operand_e))
+        ExBitNot(operand_e)        => ExBitNot(operand: fold_constants(operand_e))
+        ExIsNull(operand_e, n)     => ExIsNull(operand: fold_constants(operand_e), negated: n)
+        ExIsDistinct(l, r, n)      => ExIsDistinct(lhs: fold_constants(l), rhs: fold_constants(r), negated: n)
+        ExBetween(o, lo, hi, n)    => ExBetween(operand: fold_constants(o), low: fold_constants(lo),
+                                             high: fold_constants(hi), negated: n)
+        ExIn(o, vals, n)           => ExIn(operand: fold_constants(o), values: map_exprs(vals, fold_constants), negated: n)
+        ExInSelect(o, inner, n)    => ExInSelect(operand: fold_constants(o), inner: inner, negated: n)
+        ExLike(o, p, esc, n, g)    => ExLike(operand: fold_constants(o), pattern: p, escape: esc, negated: n, glob: g)
+        ExCoalesce(args)           => ExCoalesce(args: map_exprs(args, fold_constants))
+        ExNullif(l, r)             => ExNullif(lhs: fold_constants(l), rhs: fold_constants(r))
+        ExCall(name, args)         => ExCall(name: name, args: map_exprs(args, fold_constants))
+        ExCast(o, ty)              => ExCast(operand: fold_constants(o), ty: ty)
+        ExCase(cs, rs, otherwise)  => ExCase(conditions: map_exprs(cs, fold_constants),
+                                            results: map_exprs(rs, fold_constants),
+                                            otherwise: map_opt(otherwise, fold_constants))
+        ExAgg(call)                => e
+        ExColumn(name)             => e
+        ExQualified(table, column) => e
+        // cov: skip — a literal is constant, so fold_constants answers it without recursing
+        ExLiteral(value)           => e
+        ExScalarSelect(inner)      => e
+        ExExists(inner)            => e
+        ExWindow(spec)             => e
+
+// Every expression the plan carries, folded.
+fn fold_plan(p: Plan) -> Plan
+    map_plan(p, fold_constants)
+
+// Every expression the plan carries, put through the rules above.
+fn rule_plan(p: Plan) -> Plan
+    map_plan(p, rule_expr)
 
 // One node of the operator tree.
 pub enum Plan
@@ -76,7 +1548,7 @@ pub struct JoinStep
 // Every `Select` lowers.  See the module header for why there is no
 // gate and no fallback path.
 pub fn lower(q: sqlast.Select) -> Plan
-    todo("sql-engine-nv.sqlplan.lower")
+    lower_select(q, [])
 
 // Apply the rule-based rewrites, then the cost-based ones.
 //
@@ -86,7 +1558,7 @@ pub fn lower(q: sqlast.Select) -> Plan
 // the predicate names only grouping columns, inclusive-range merging,
 // and dropping an identity LIMIT.
 pub fn optimise(p: Plan) -> Plan
-    todo("sql-engine-nv.sqlplan.optimise")
+    reorder_in(optimise_rules(p), [])
 
 // Apply only the rewrites that do not need statistics.
 //
@@ -95,7 +1567,7 @@ pub fn optimise(p: Plan) -> Plan
 // a test that wants to check one rewrite should not have to hold the
 // statistics still.
 pub fn optimise_rules(p: Plan) -> Plan
-    todo("sql-engine-nv.sqlplan.optimise_rules")
+    push_in(prune_in(rule_plan(fold_plan(p)), []), [])
 
 // Reorder a join chain by estimated cardinality.
 //
@@ -103,7 +1575,7 @@ pub fn optimise_rules(p: Plan) -> Plan
 // is the `core` shape: the numbers come from `ANALYZE`, and `ANALYZE`
 // reads pages, and reading pages is the host's.
 pub fn reorder_joins(p: Plan, stats: [TableStats]) -> Plan
-    todo("sql-engine-nv.sqlplan.reorder_joins")
+    reorder_in(p, stats)
 
 // What `ANALYZE` learned about one table.
 //
@@ -120,7 +1592,9 @@ pub struct TableStats
 // This rendering is a published format: it is what `EXPLAIN` returns
 // as a single-column result, so a tool parsing it is parsing this.
 pub fn explain(p: Plan) -> Str
-    todo("sql-engine-nv.sqlplan.explain")
+    var lines: [Str] = []
+    explain_into(p, 0, var lines)
+    str.join(lines, "\n")
 
 // The estimated row count this plan produces, given these statistics.
 //
@@ -128,7 +1602,47 @@ pub fn explain(p: Plan) -> Str
 // wants, and because a consumer with better statistics than `ANALYZE`
 // collected can supply them.
 pub fn estimate_rows(p: Plan, stats: [TableStats]) -> Int
-    todo("sql-engine-nv.sqlplan.estimate_rows")
+    match p
+        PScan(table, as_name)                       =>
+            match stats_of(stats, table)
+                Some(s) => at_least_one(s.rows)
+                None    => nominal_rows()
+        PSubquery(inner, as_name)                   => at_least_one(estimate_rows(inner, stats))
+        PJoin(left, joins)                          =>
+            var rows = at_least_one(estimate_rows(left, stats))
+            for j in joins
+                let right = at_least_one(estimate_rows(j.right, stats))
+                let joined = math.checked_mul(rows, right) ?? rows
+                if j.kind == JkInner
+                    rows = joined
+                else
+                    rows = rows + right
+            rows
+        PFilter(input, predicate)                   => at_least_one(estimate_rows(input, stats) / 3)
+        PAggregate(input, group_by, listed, having) =>
+            if list.len(group_by) == 0
+                1
+            else
+                at_least_one(estimate_rows(input, stats) / 10)
+        PSort(input, order_by)                      => estimate_rows(input, stats)
+        PDistinct(input)                            => at_least_one(estimate_rows(input, stats) / 2)
+        PLimit(input, limit, offset)                =>
+            var rows = at_least_one(estimate_rows(input, stats))
+            match limit
+                Some(n) =>
+                    rows = smaller(rows, n)
+                None    => ()
+            match offset
+                Some(n) =>
+                    rows = rows - n
+                None    => ()
+            at_least_one(rows)
+        PProject(input, listed)                     => estimate_rows(input, stats)
+        PWindow(input, calls)                       => estimate_rows(input, stats)
+        PSetOp(left, op, all, right)                =>
+            at_least_one(estimate_rows(left, stats) + estimate_rows(right, stats))
+        PRecursive(anchor, body, name)              => at_least_one(estimate_rows(anchor, stats) * 10)
+        PValues(rows)                               => at_least_one(list.len(rows))
 
 // Every base table this plan reads, in first-touch order.
 //
@@ -136,19 +1650,35 @@ pub fn estimate_rows(p: Plan, stats: [TableStats]) -> Int
 // which is what lets a host prefetch instead of stalling once per
 // table.
 pub fn tables_of(p: Plan) -> [Str]
-    todo("sql-engine-nv.sqlplan.tables_of")
+    var out: [Str] = []
+    collect_tables(p, var out)
+    out
 
 // The column names this plan's rows will carry.
 //
 // Answered from the plan and the schema without running anything,
 // which is what a prepared statement's result metadata is.
 pub fn output_columns(p: Plan, schema: [ColumnsOf]) -> [Str]
-    todo("sql-engine-nv.sqlplan.output_columns")
+    output_of(p, schema)
 
 // One table's column names, for the metadata answer above.
 pub struct ColumnsOf
     table: Str
     columns: [Str]
+
+// The literal a constant expression folds to.
+//
+// A comparison is the exception: its value is a truth value, and
+// `v = 1` is the SQL spelling of one, so a folded comparison keeps its
+// own shape and asks whether the value it produced is the true one.
+// The rewrite then still reads as the predicate it replaces — true,
+// false or NULL — where a bare `1` would say nothing about what was
+// compared and a bare `0` would read as the integer it is not.
+fn folded_literal(e: sqlast.Expr, v: btcell.Cell) -> sqlast.Expr
+    match e
+        ExCompare(_, _, _) => ExCompare(op: OpEq, lhs: ExLiteral(value: v),
+                                        rhs: ExLiteral(value: btcell.of_int(1)))
+        _                  => ExLiteral(value: v)
 
 // Fold every constant sub-expression to a literal.
 //
@@ -156,11 +1686,55 @@ pub struct ColumnsOf
 // a DEFAULT both want without the rest of the optimiser, and because
 // it is the one whose result a reader can verify by eye.
 pub fn fold_constants(e: sqlast.Expr) -> sqlast.Expr
-    todo("sql-engine-nv.sqlplan.fold_constants")
+    match const_value(e)
+        Some(v) => folded_literal(e, v)
+        None    => fold_children(e)
 
 // Evaluate an expression that names no column.
 //
 // `None` when the expression names one, which is how the folder tells
 // a constant from a row-dependent expression without a second pass.
 pub fn const_value(e: sqlast.Expr) -> ?btcell.Cell
-    todo("sql-engine-nv.sqlplan.const_value")
+    match e
+        ExLiteral(value)                       => Some(value)
+        ExBinop(op, l, r)                      => bin_op(op, l, r)
+        ExCompare(op, l, r)                    => cmp_op(op, l, r)
+        ExAnd(l, r)                            => logic_op(l, r, true)
+        ExOr(l, r)                             => logic_op(l, r, false)
+        ExNot(operand_e)                       =>
+            match const_value(operand_e)
+                Some(a) => Some(truth_cell(not_truth(truth_of(a))))
+                None    => None
+        ExBitNot(operand_e)                    =>
+            match const_value(operand_e)
+                Some(a) =>
+                    match exact_int(a)
+                        Some(x) => Some(btcell.of_int(~x))
+                        None    => None
+                None    => None
+        ExIsNull(operand_e, negated)           => null_test(operand_e, negated)
+        ExIsDistinct(l, r, negated)            => distinct_test(l, r, negated)
+        ExBetween(o, lo, hi, negated)          => between_test(o, lo, hi, negated)
+        ExIn(o, values, negated)               => in_test(o, values, negated)
+        ExCoalesce(args)                       =>
+            match const_list(args)
+                Some(vs) => coalesce_cell(vs)
+                None     => None
+        ExNullif(l, r)                         =>
+            match const_value(l)
+                Some(a) =>
+                    match const_value(r)
+                        Some(b) => Some(nullif_cell(a, b))
+                        None    => None
+                None    => None
+        ExCase(conditions, results, otherwise) =>
+            match const_list(conditions)
+                Some(cs) =>
+                    match const_list(results)
+                        Some(rs) =>
+                            match const_value_or_null(otherwise)
+                                Some(f) => pick_case(cs, rs, f)
+                                None    => None
+                        None     => None
+                None     => None
+        _                                      => None

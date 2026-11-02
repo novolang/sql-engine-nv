@@ -30,11 +30,228 @@
 //     RECOGNISED.  An identifier is a run of ASCII letters, digits and
 //     underscores, so a column named `"select"` cannot be spelled.
 //
-// Both are on the list this package means to close before `0.1.0`,
-// and both are stated rather than discovered because a dump that
+// Both are stated rather than discovered because a dump that
 // carries a comment is the first file most people try.
 
 use std.list
+use std.str
+
+// The byte at `i`, or -1 past the end, so a two-byte lookahead ahead of
+// the scan needs no bounds test of its own.
+fn byte_or_eof(src: Str, i: Int) -> Int
+    str.byte_at_or(src, i, 0 - 1)
+
+// ASCII digit, letter or underscore.  Underscore starts a name, so it
+// belongs to both classes rather than to neither.
+fn is_digit(b: Int) -> Bool
+    b >= '0' and b <= '9'
+
+fn is_alpha(b: Int) -> Bool
+    b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b == '_'
+
+fn is_space(b: Int) -> Bool
+    b == ' ' or b == '\t' or b == '\n' or b == '\r'
+
+// The value of an ASCII hex digit, or `None` for a byte that is not one.
+fn hex_value(b: Int) -> ?Int
+    match b
+        48..=57  => Some(b - '0')
+        97..=102 => Some(b - 'a' + 10)
+        65..=70  => Some(b - 'A' + 10)
+        _        => None
+
+// The two-byte operator starting at a byte pair, or `None` when the
+// pair is two separate one-byte operators.
+fn two_byte_punct(c: Int, d: Int) -> ?Str
+    match (c, d)
+        (60, 61)   => Some("<=")
+        (62, 61)   => Some(">=")
+        (60, 62)   => Some("<>")
+        (33, 61)   => Some("!=")
+        (124, 124) => Some("||")
+        (60, 60)   => Some("<<")
+        (62, 62)   => Some(">>")
+        _          => None
+
+// The one-byte operator a byte spells, or `None` for a byte that spells
+// nothing and is therefore an error token.
+fn one_byte_punct(c: Int) -> ?Str
+    match c
+        44  => Some(",")
+        40  => Some("(")
+        41  => Some(")")
+        59  => Some(";")
+        42  => Some("*")
+        61  => Some("=")
+        60  => Some("<")
+        62  => Some(">")
+        43  => Some("+")
+        45  => Some("-")
+        47  => Some("/")
+        37  => Some("%")
+        124 => Some("|")
+        38  => Some("&")
+        126 => Some("~")
+        46  => Some(".")
+        _   => None
+
+// The reserved words, sorted, in the one place both the check and the
+// published list read, so the two cannot drift.  A word is compared
+// against the whole list, which is short enough for a linear scan to be
+// cheaper than the table that would replace it.
+fn reserved() -> [Str]
+    ["ABORT", "ABS", "ADD", "AFTER", "ALL", "ALTER", "ANALYZE", "AND",
+     "AS", "ASC", "AUTOINCREMENT", "AVG", "BEFORE", "BEGIN", "BETWEEN",
+     "BLOB", "BY", "CASE", "CAST", "CEIL", "CHAR", "CHECK", "COALESCE",
+     "COLUMN", "COMMIT", "CONFLICT", "COUNT", "CREATE", "DATETIME",
+     "DATE", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DO", "DOUBLE",
+     "DROP", "ELSE", "END", "ESCAPE", "EXCEPT", "EXISTS", "EXP",
+     "EXPLAIN", "FAIL", "FLOAT", "FLOOR", "FOREIGN", "FROM", "FULL",
+     "GLOB", "GROUP", "GROUP_CONCAT", "HAVING", "HEX", "IF", "IFNULL",
+     "IGNORE", "IIF", "IN", "INDEX", "INNER", "INSERT", "INSTEAD",
+     "INTEGER", "INTERSECT", "INTO", "IS", "JOIN", "KEY", "LEFT",
+     "LENGTH", "LIKE", "LIMIT", "LOG", "LOWER", "LTRIM", "MAX", "MEDIAN",
+     "MIN", "MOD", "NOT", "NOTHING", "NULL", "NULLIF", "OFFSET", "ON",
+     "OR", "ORDER", "OUTER", "OVER", "PRAGMA", "PRIMARY", "POW", "REAL",
+     "RECURSIVE", "REFERENCES", "RELEASE", "RENAME", "REPLACE",
+     "RETURNING", "RIGHT", "ROLLBACK", "ROUND", "SAVEPOINT", "SELECT",
+     "SET", "SIGN", "SQRT", "STRFTIME", "SUBSTR", "SUM", "TABLE", "TEXT",
+     "THEN", "TIME", "TO", "TOTAL", "TRIGGER", "TRIM", "TYPEOF", "UNION",
+     "UNIQUE", "UPDATE", "UPPER", "USING", "VALUES", "VIEW", "WHEN",
+     "WHERE", "WITH"]
+
+// True when this upper-cased word is a reserved word.
+fn is_reserved(upper: Str) -> Bool
+    list.contains(reserved(), upper)
+
+// A token and the byte offset just past the run it covered, so the scan
+// loop advances by what the sub-scan consumed rather than re-reading it.
+struct Scanned
+    token: Token
+    next: Int
+
+// A token of the given kind over `[from, to)`.
+fn tok_at(src: Str, kind: TokKind, from: Int, to: Int) -> Scanned
+    Scanned { token: Token { kind: kind, text: str.slice(src, from, to), offset: from },
+              next: to }
+
+// An error token naming the run it could not read.
+fn err_at(src: Str, from: Int, to: Int) -> Scanned
+    Scanned { token: Token { kind: TkErr, text: str.slice(src, from, to), offset: from },
+              next: to }
+
+// The end of the identifier run starting at `i`.
+fn scan_word(src: Str, i: Int) -> Scanned
+    var j = i
+    while j < str.len(src) and (is_alpha(byte_or_eof(src, j)) or is_digit(byte_or_eof(src, j)))
+        j = j + 1
+    let word = str.slice(src, i, j)
+    if is_reserved(str.upper(word))
+        tok_at(src, TkKeyword, i, j)
+    else
+        tok_at(src, TkIdent, i, j)
+
+// The end of the digit run starting at `i`, and whether it spelled a
+// float.  A dot is part of the number only when a digit follows it, so
+// `12.` is an integer and a dot rather than a malformed float.
+fn scan_number(src: Str, i: Int) -> Scanned
+    var j = i
+    while is_digit(byte_or_eof(src, j))
+        j = j + 1
+    if byte_or_eof(src, j) == '.' and is_digit(byte_or_eof(src, j + 1))
+        j = j + 1
+        while is_digit(byte_or_eof(src, j))
+            j = j + 1
+        tok_at(src, TkFloat, i, j)
+    else
+        tok_at(src, TkInt, i, j)
+
+// The end of the quoted run starting at the opening quote, and the
+// decoded content.  `''` is one apostrophe; a run that never closes is
+// an error token covering the rest of the input.
+fn scan_string(src: Str, i: Int) -> Scanned
+    let n = str.len(src)
+    var j = i + 1
+    var body = ""
+    var closed = false
+    while not closed and j < n
+        if byte_or_eof(src, j) == '\''
+            if byte_or_eof(src, j + 1) == '\''
+                body = body + "'"
+                j = j + 2
+            else
+                closed = true
+        else
+            body = body + str.slice(src, j, j + 1)
+            j = j + 1
+    if closed
+        Scanned { token: Token { kind: TkStr, text: body, offset: i }, next: j + 1 }
+    else
+        err_at(src, i, n)
+
+// The end of the hex run starting at `X'`.  An odd digit count, a byte
+// that is not a hex digit, or no closing quote is an error token.
+fn scan_blob(src: Str, i: Int) -> Scanned
+    let n = str.len(src)
+    var j = i + 2
+    var closed = false
+    var good = true
+    while good and not closed and j < n
+        match (hex_value(byte_or_eof(src, j)), hex_value(byte_or_eof(src, j + 1)))
+            _ if byte_or_eof(src, j) == '\'' =>
+                closed = true
+            (Some(_), Some(_))               =>
+                j = j + 2
+            _                                =>
+                good = false
+    if closed and good
+        // `next` is past the closing quote: a token that stopped on it
+        // would leave the quote behind for the next scan.
+        Scanned { token: Token { kind: TkBlob, text: str.slice(src, i + 2, j), offset: i },
+                  next: j + 1 }
+    else if closed
+        // cov: skip — a bad hex digit ends the loop before a quote can close it
+        err_at(src, i, j + 1)
+    else
+        err_at(src, i, n)
+
+// A punctuation token, or an error token for a byte that spells no
+// operator.  A non-ASCII byte is consumed with its continuation bytes,
+// so an error token never splits a UTF-8 sequence.
+fn scan_punct(src: Str, i: Int) -> Scanned
+    let c = byte_or_eof(src, i)
+    let d = byte_or_eof(src, i + 1)
+    match two_byte_punct(c, d)
+        Some(_) => tok_at(src, TkPunct, i, i + 2)
+        None    =>
+            match one_byte_punct(c)
+                Some(op) => tok_at(src, TkPunct, i, i + 1)
+                None     =>
+                    var j = i + 1
+                    if c >= 128
+                        while byte_or_eof(src, j) >= 128
+                            j = j + 1
+                    err_at(src, i, j)
+
+// One token starting at `i`.
+fn scan_token(src: Str, i: Int) -> Scanned
+    let c = byte_or_eof(src, i)
+    match c
+        48..=57                                     => scan_number(src, i)
+        120 | 88 if byte_or_eof(src, i + 1) == '\'' => scan_blob(src, i)
+        39                                          => scan_string(src, i)
+        _ if is_alpha(c)                            => scan_word(src, i)
+        _                                           => scan_punct(src, i)
+
+// A token as SQL text.  Text and blob tokens are re-quoted, because
+// their `text` is the decoded content.
+fn show_token(t: Token) -> Str
+    if t.kind == TkStr
+        "'" + str.replace(t.text, "'", "''") + "'"
+    else if t.kind == TkBlob
+        "X'" + t.text + "'"
+    else
+        t.text
 
 // What a token is, at the coarseness a consumer needs.
 //
@@ -89,7 +306,18 @@ pub struct Token
 //     println(string_of_int(list.len(toks)))    // 3: SELECT, 1, end
 // ```
 pub fn lex(src: Str) -> [Token]
-    todo("sql-engine-nv.sqltok.lex")
+    var toks: [Token] = []
+    var i = 0
+    let n = str.len(src)
+    while i < n
+        if is_space(byte_or_eof(src, i))
+            i = i + 1
+        else
+            let scanned = scan_token(src, i)
+            toks = list.push(toks, scanned.token)
+            i = scanned.next
+    list.push(toks, Token { kind: TkEnd, text: "", offset: n })
+    toks
 
 // The reserved word this token is, upper-cased, or `None` when it is
 // not a keyword.
@@ -98,14 +326,17 @@ pub fn lex(src: Str) -> [Token]
 // comparing against `"SELECT"` should not have to care what the user
 // typed.
 pub fn keyword(t: Token) -> ?Str
-    todo("sql-engine-nv.sqltok.keyword")
+    if t.kind == TkKeyword
+        Some(str.upper(t.text))
+    else
+        None
 
 // True when this token is the named reserved word, compared without
 // regard to case.
 //
 // The one predicate that replaces novodb's hundred and thirty.
 pub fn is_keyword(t: Token, word: Str) -> Bool
-    todo("sql-engine-nv.sqltok.is_keyword")
+    t.kind == TkKeyword and str.upper(t.text) == str.upper(word)
 
 // The full reserved-word list this lexer recognises, upper-cased and
 // sorted.
@@ -114,14 +345,28 @@ pub fn is_keyword(t: Token, word: Str) -> Bool
 // completes SQL for this engine needs the set, and a consumer choosing
 // a column name needs to know what it cannot be called.
 pub fn keywords() -> [Str]
-    todo("sql-engine-nv.sqltok.keywords")
+    reserved()
 
 // The line and column of a byte offset in this source, both 1-based.
 //
 // Kept here rather than in the error type because it needs the source
 // text, which the error does not carry.
 pub fn position(src: Str, offset: Int) -> LineCol
-    todo("sql-engine-nv.sqltok.position")
+    let n = str.len(src)
+    var stop = offset
+    if stop < 0
+        stop = 0
+    else if stop > n
+        stop = n
+    var line = 1
+    var line_start = 0
+    var i = 0
+    while i < stop
+        if byte_or_eof(src, i) == '\n'
+            line = line + 1
+            line_start = i + 1
+        i = i + 1
+    LineCol { line: line, col: stop - line_start + 1 }
 
 // A 1-based line and column.
 pub struct LineCol
@@ -133,4 +378,8 @@ pub struct LineCol
 // Used by the round-trip check the parser's test suite runs, and by
 // the `EXPLAIN` output, so it is behaviour rather than a debug aid.
 pub fn show(toks: [Token]) -> Str
-    todo("sql-engine-nv.sqltok.show")
+    var parts: [Str] = []
+    for t in toks
+        if t.kind != TkEnd
+            list.push(parts, show_token(t))
+    str.join(parts, " ")

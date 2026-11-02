@@ -1,10 +1,8 @@
 // sqlengine_tests.nv — the step protocol, driven by hand.
 //
-// EVERY TEST HERE FAILS TODAY: sql-engine-nv is published as its
-// interface and every body is `todo()`.  The file is written the way a
-// HOST writes against this package, because the loop is the interface,
-// and an interface nobody has written a caller for has not been
-// reviewed.
+// The file is written the way a HOST writes against this package,
+// because the loop is the interface, and an interface nobody has
+// written a caller for has not been reviewed.
 
 use std.test
 use std.list
@@ -13,6 +11,8 @@ use btcell
 use btree
 use sqltok
 use sqlengine
+use sqlast
+use sqlplan
 
 // One stored page: enough to answer a `PrNeedPage`.
 struct Page
@@ -83,11 +83,35 @@ fn drive_stmt(engine: sqlengine.Engine, st: sqlengine.Statement, pages: [Page]) 
     Run { rows: rows, affected: affected, reads: reads, writes: writes,
           allocs: allocs, frees: frees, stalled: stalled, failed: failed }
 
+// The schema the tests below prepare against: one table `t(a INTEGER,
+// b TEXT)` rooted at page 4, so that a scan of it has a page to ask
+// for.  `prepared` needs a `t` to prepare against, because a statement
+// over a table no schema carries is refused at prepare — which is what
+// `test_an_unknown_table_is_caught_at_prepare_and_not_at_step` pins —
+// and an empty schema refuses every statement that names one.
+fn test_schema() -> sqlengine.Schema
+    let a = ColDef { name: "a", ty: CtInteger, not_null: false, unique: false,
+                     primary_key: false, auto_increment: false,
+                     default_value: None, check: None }
+    let b = ColDef { name: "b", ty: CtText, not_null: false, unique: false,
+                     primary_key: false, auto_increment: false,
+                     default_value: None, check: None }
+    let t = TableDef { name: "t", columns: [a, b], checks: [], foreign_keys: [],
+                       root_page: 4, next_rowid: 1, auto_increment_high: 0 }
+    sqlengine.schema_with_table(sqlengine.schema_new(), t)
+
+// The panic moves one frame down because a `todo` whose argument is
+// read from an arm local leaks the value its match answers — here a
+// whole Statement graph.
+// `todo(msg)` here takes a bare parameter and is clean.
+fn give_up(msg: Str) -> sqlengine.Statement
+    todo(msg)
+
 fn prepared(sql: Str) -> sqlengine.Statement
-    let e = sqlengine.open(sqlengine.schema_new())
+    let e = sqlengine.open(test_schema())
     match sqlengine.prepare(e, sql)
         Ok(st) => st
-        Err(x) => todo("sqlengine_tests.prepared — " + x.message())
+        Err(x) => give_up("sqlengine_tests.prepared — " + x.message())
 
 @test
 fn test_a_schema_is_handed_in_and_never_read() [io]
@@ -143,7 +167,7 @@ fn test_a_select_asks_for_its_root_page_first() [io]
     // of a `btree.Cursor` it is holding, which is the argument for
     // `SrPage` carrying btree-nv's type rather than four arms of its
     // own.
-    let e = sqlengine.open(sqlengine.schema_new())
+    let e = sqlengine.open(test_schema())
     let out = drive_stmt(e, prepared("SELECT * FROM t"), [])
     test.assert_true(out.reads > 0, "a scan reads")
     test.assert_true(out.stalled, "and stalls when the host has nothing to give")
@@ -153,7 +177,7 @@ fn test_a_select_writes_nothing() [io]
     // A write the engine did not need is a page the pager has to
     // journal and fsync, so "did it write" is behaviour and not an
     // internal.
-    let e = sqlengine.open(sqlengine.schema_new())
+    let e = sqlengine.open(test_schema())
     let out = drive_stmt(e, prepared("SELECT * FROM t"), [])
     test.assert_eq(out.writes, 0)
     test.assert_eq(out.allocs, 0)

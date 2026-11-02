@@ -24,9 +24,7 @@
 // That is a compiler limitation showing through a data type, and this
 // package does NOT carry it forward: `Select` below holds `?Select`
 // and `[Select]` directly, and the re-parse is gone with it.  A
-// consumer reading `Expr` gets a tree.  Whether the limitation is
-// still real is a question for the implementation lane and not for
-// this interface — it is filed as an assumption in the README.
+// consumer reading `Expr` gets a tree.
 //
 // The second difference is `Cell`.  novodb has `parse.Value` for a
 // literal and `btree.Cell` for a stored value — the same five storage
@@ -56,7 +54,17 @@ pub enum ColType
 // than SQL text — a migration tool, an importer — has to land on the
 // same answer the parser would.
 pub fn affinity_of(declared: Str) -> ColType
-    todo("sql-engine-nv.sqlast.affinity_of")
+    let u = str.upper(declared)
+    if str.contains(u, "INT")
+        CtInteger
+    else if str.contains(u, "CHAR") or str.contains(u, "CLOB") or str.contains(u, "TEXT")
+        CtText
+    else if u == "" or str.contains(u, "BLOB")
+        CtBlob
+    else if str.contains(u, "REAL") or str.contains(u, "FLOA") or str.contains(u, "DOUB")
+        CtReal
+    else
+        CtNumeric
 
 // One column of a `CREATE TABLE`.
 //
@@ -301,8 +309,7 @@ pub struct Cte
 // A `FOREIGN KEY` constraint.
 //
 // An `ON DELETE` / `ON UPDATE` action parses and is recorded; the
-// executor evaluates every action as NO ACTION, which novodb does too
-// and which this package means to close before `0.1.0`.
+// executor evaluates every action as NO ACTION, which novodb does too.
 pub struct ForeignKey
     columns: [Str]
     parent_table: Str
@@ -440,13 +447,1541 @@ pub enum TriggerEvent
     TeUpdate
     TeDelete
 
+// The parser's position in one statement.
+//
+// A struct rather than a bundle of parameters because recovery reports
+// into one error list whichever rule is running, so the list travels
+// with the position.
+struct Parser
+    toks: [sqltok.Token]
+    var at: Int
+    src: Str
+    var errors: [SqlError]
+    // How many expressions, unary operators and NOTs the parse is
+    // inside, held to `SQL_MAX_EXPR_DEPTH`.
+    var depth: Int
+
+// The end token, made rather than read, for a cursor that ran off a
+// token list the caller handed in without one.
+fn end_of(p: Parser) -> sqltok.Token
+    Token { kind: TkEnd, text: "", offset: str.len(p.src) }
+
+// The token under the cursor.
+fn peek(p: Parser) -> sqltok.Token
+    if p.at >= list.len(p.toks)
+        end_of(p)
+    else
+        p.toks[p.at]
+
+// The token under the cursor, and the cursor one further on.
+fn taken(var p: Parser) -> sqltok.Token
+    let t = peek(p)
+    p.at = p.at + 1
+    t
+
+// Recovery, not a halt: one pass that reports every problem it finds
+// beats one typo per run.
+fn missed(var p: Parser, what: Str)
+    let e = SeSyntax(message: what, offset: peek(p).offset)
+    p.errors = list.push(p.errors, e)
+
+// A form this engine does not carry, which is a different answer from
+// text that is not SQL at all.
+fn unsupported(var p: Parser, feature: Str)
+    let e = SeUnsupported(feature: feature, offset: peek(p).offset)
+    p.errors = list.push(p.errors, e)
+
+// True when the token under the cursor is this punctuation.
+fn at_punct(p: Parser, s: Str) -> Bool
+    let t = peek(p)
+    t.kind == TkPunct and t.text == s
+
+// The punctuation under the cursor, or "" when the cursor is on any
+// other kind of token.
+fn punct_here(p: Parser) -> Str
+    let t = peek(p)
+    match t.kind
+        TkPunct => t.text
+        _       => ""
+
+// The upper-cased word under the cursor, a name or a keyword, or ""
+// when the cursor is on any other kind of token.  A `match` on it is
+// the `at_word` test for every word at once.
+fn word_here(p: Parser) -> Str
+    let t = peek(p)
+    match t.kind
+        TkKeyword | TkIdent => str.upper(t.text)
+        _                   => ""
+
+// True when the token under the cursor spells this word.  A name and a
+// keyword are both accepted, because a table named `temp` and the
+// `TEMP` of `CREATE TEMP TABLE` are one spelling to a reader.
+fn at_word(p: Parser, w: Str) -> Bool
+    let t = peek(p)
+    (t.kind == TkKeyword or t.kind == TkIdent) and str.upper(t.text) == w
+
+// True when the token under the cursor spells one of these words.
+fn at_any(p: Parser, ws: [Str]) -> Bool
+    let t = peek(p)
+    (t.kind == TkKeyword or t.kind == TkIdent) and list.contains(ws, str.upper(t.text))
+
+// True when the token `ahead` past the cursor spells this word.  A
+// rule that has to look past the token it is standing on — the alias
+// rule, deciding whether `NATURAL` starts a join — needs one token of
+// lookahead and nothing else.
+fn at_word_after(p: Parser, ahead: Int, w: Str) -> Bool
+    let t = at_offset(p, ahead)
+    (t.kind == TkKeyword or t.kind == TkIdent) and str.upper(t.text) == w
+
+// The token `ahead` past the cursor, or the end token.
+fn at_offset(p: Parser, ahead: Int) -> sqltok.Token
+    if p.at + ahead >= list.len(p.toks)
+        end_of(p)
+    else
+        p.toks[p.at + ahead]
+
+// Take this punctuation if it is there.
+fn eat(var p: Parser, s: Str) -> Bool
+    if at_punct(p, s)
+        p.at = p.at + 1
+        true
+    else
+        false
+
+// Take this word if it is there.
+fn eat_word(var p: Parser, w: Str) -> Bool
+    if at_word(p, w)
+        p.at = p.at + 1
+        true
+    else
+        false
+
+// Take this punctuation, or report that it was missing.
+fn want(var p: Parser, s: Str) -> Bool
+    if eat(var p, s)
+        true
+    else
+        missed(var p, "expected " + s)
+        false
+
+// Take this word, or report that it was missing.
+fn want_word(var p: Parser, w: Str) -> Bool
+    if eat_word(var p, w)
+        true
+    else
+        missed(var p, "expected " + w)
+        false
+
+// The name under the cursor, and the cursor past it.
+fn name_here(var p: Parser) -> Str
+    let t = peek(p)
+    if t.kind == TkIdent or t.kind == TkKeyword
+        p.at = p.at + 1
+        t.text
+    else
+        missed(var p, "expected a name")
+        ""
+
+// A comma-separated name list.
+fn name_list(var p: Parser) -> [Str]
+    var names: [Str] = []
+    var going = true
+    while going
+        names = list.push(names, name_here(var p))
+        if not eat(var p, ",")
+            going = false
+    names
+
+// `IF EXISTS`, consumed when present.
+fn eat_if_exists(var p: Parser) -> Bool
+    if not at_word(p, "IF")
+        return false
+    let _ = taken(var p)
+    let _ = eat_word(var p, "EXISTS")
+    true
+
+// `IF NOT EXISTS`, consumed when present.
+fn eat_if_not_exists(var p: Parser) -> Bool
+    if not at_word(p, "IF")
+        return false
+    let _ = taken(var p)
+    let _ = eat_word(var p, "NOT")
+    let _ = eat_word(var p, "EXISTS")
+    true
+
+// Skip a clause this package does not carry to the end of its
+// statement, so one refusal does not become a cascade.
+fn skip_to_stmt_end(var p: Parser)
+    var going = true
+    while going
+        if peek(p).kind == TkEnd or at_punct(p, ";")
+            going = false
+        else
+            p.at = p.at + 1
+
+// Skip to the end of one comma-separated item.
+fn skip_to_item_end(var p: Parser)
+    var going = true
+    while going
+        if peek(p).kind == TkEnd or at_punct(p, ",") or at_punct(p, ")")
+            going = false
+        else
+            p.at = p.at + 1
+
+// The deepest expression nesting parsed, which is SQLite's limit.  Each
+// level is a call frame per precedence rule, so a statement without a
+// bound could be written to exhaust the stack.
+const SQL_MAX_EXPR_DEPTH = 1000
+
+// Go one level deeper into an expression.  Past the limit the nesting is
+// recorded as a syntax error and the rest of the statement is skipped, so
+// that every caller unwinds at once; the answer is then `false` and the
+// caller must not call `leave`.
+fn enter(var p: Parser) -> Bool
+    if p.depth >= SQL_MAX_EXPR_DEPTH
+        missed(var p, "expression nested deeper than ${SQL_MAX_EXPR_DEPTH} levels")
+        p.at = list.len(p.toks)
+        return false
+    p.depth = p.depth + 1
+    true
+
+fn leave(var p: Parser)
+    p.depth = p.depth - 1
+
+// An integer, with a leading sign.
+fn int_here(var p: Parser) -> Int
+    let t = peek(p)
+    if t.kind == TkInt
+        let _ = taken(var p)
+        str.to_int(t.text) ?? 0
+    else if at_punct(p, "-")
+        let _ = taken(var p)
+        0 - int_here(var p)
+    else
+        missed(var p, "expected an integer")
+        0
+
+// A string literal's content, or a refusal when the token is not one.
+fn string_here(var p: Parser, e: Expr, what: Str) -> Str
+    match e
+        ExLiteral(v) =>
+            match btcell.as_str(v)
+                Some(s) => s
+                None    =>
+                    missed(var p, what + " must be a string literal")
+                    ""
+        _            =>
+            missed(var p, what + " must be a string literal")
+            ""
+
+// The column an aggregate is over: its name when it names one, and its
+// printed form otherwise, because the call holds text and not a tree.
+fn aggregate_column(e: Expr) -> Str
+    match e
+        ExColumn(name)         => name
+        ExQualified(_, column) => column
+        _                      => show_expr(e)
+
+// One syntax tree, in the order the grammar binds it.
+fn parse_expr(var p: Parser) -> Expr
+    if not enter(var p)
+        return ExLiteral(value: btcell.null_cell())
+    let e = parse_or(var p)
+    leave(var p)
+    e
+
+fn parse_or(var p: Parser) -> Expr
+    var lhs = parse_and(var p)
+    while at_word(p, "OR")
+        let _ = taken(var p)
+        lhs = ExOr(lhs: lhs, rhs: parse_and(var p))
+    lhs
+
+fn parse_and(var p: Parser) -> Expr
+    var lhs = parse_not(var p)
+    while at_word(p, "AND")
+        let _ = taken(var p)
+        lhs = ExAnd(lhs: lhs, rhs: parse_not(var p))
+    lhs
+
+fn parse_not(var p: Parser) -> Expr
+    if at_word(p, "NOT")
+        let _ = taken(var p)
+        if not enter(var p)
+            return ExLiteral(value: btcell.null_cell())
+        let inner = parse_not(var p)
+        leave(var p)
+        ExNot(operand: inner)
+    else
+        parse_comparison(var p)
+
+fn cmp_op_here(p: Parser) -> ?CmpOp
+    match punct_here(p)
+        "="         => Some(OpEq)
+        "!=" | "<>" => Some(OpNe)
+        "<="        => Some(OpLe)
+        ">="        => Some(OpGe)
+        "<"         => Some(OpLt)
+        ">"         => Some(OpGt)
+        _           => None
+
+fn parse_comparison(var p: Parser) -> Expr
+    let lhs = parse_bitwise(var p)
+    if at_word(p, "IS")
+        let _ = taken(var p)
+        let negated = eat_word(var p, "NOT")
+        if eat_word(var p, "NULL")
+            return ExIsNull(operand: lhs, negated: negated)
+        // `IS` is SQLite's `IS NOT DISTINCT FROM`, so a bare `IS` is
+        // the negated form of this node and `IS NOT` the plain one,
+        // while the `DISTINCT FROM` spelling flips them back.  The
+        // flag is read off both words rather than off `NOT` alone
+        // because the NULL test above wants the opposite reading:
+        // taken from `NOT` alone, `a IS b` is folded as `a IS DISTINCT
+        // FROM b` and answers the opposite of what it means.
+        let distinct = eat_word(var p, "DISTINCT")
+        let _ = eat_word(var p, "FROM")
+        var is_not_distinct = not negated
+        if distinct
+            is_not_distinct = negated
+        return ExIsDistinct(lhs: lhs, rhs: parse_bitwise(var p), negated: is_not_distinct)
+    let negated = eat_word(var p, "NOT")
+    if at_word(p, "LIKE") or at_word(p, "GLOB")
+        let glob = at_word(p, "GLOB")
+        let _ = taken(var p)
+        let pattern = string_here(var p, parse_bitwise(var p), "a LIKE pattern")
+        var escape = ""
+        if at_word(p, "ESCAPE")
+            let _ = taken(var p)
+            escape = string_here(var p, parse_bitwise(var p), "an ESCAPE")
+        return ExLike(operand: lhs, pattern: pattern, escape: escape,
+                      negated: negated, glob: glob)
+    if at_word(p, "BETWEEN")
+        let _ = taken(var p)
+        let low = parse_bitwise(var p)
+        let _ = want_word(var p, "AND")
+        return ExBetween(operand: lhs, low: low, high: parse_bitwise(var p), negated: negated)
+    if at_word(p, "IN")
+        let _ = taken(var p)
+        return parse_in(var p, lhs, negated)
+    match cmp_op_here(p)
+        Some(op) =>
+            let _ = taken(var p)
+            ExCompare(op: op, lhs: lhs, rhs: parse_bitwise(var p))
+        None     =>
+            if negated
+                missed(var p, "expected LIKE, GLOB, IN or BETWEEN after NOT")
+            lhs
+
+fn parse_in(var p: Parser, lhs: Expr, negated: Bool) -> Expr
+    if not want(var p, "(")
+        return ExIn(operand: lhs, values: [], negated: negated)
+    if at_word(p, "SELECT") or at_word(p, "WITH")
+        let inner = parse_select(var p)
+        let _ = want(var p, ")")
+        return ExInSelect(operand: lhs, inner: inner, negated: negated)
+    var values: [Expr] = []
+    var going = true
+    while going
+        values = list.push(values, parse_expr(var p))
+        if not eat(var p, ",")
+            going = false
+    let _ = want(var p, ")")
+    ExIn(operand: lhs, values: values, negated: negated)
+
+fn bit_op_here(p: Parser) -> ?BinOp
+    match punct_here(p)
+        "&"  => Some(BopBitAnd)
+        "|"  => Some(BopBitOr)
+        "<<" => Some(BopShl)
+        ">>" => Some(BopShr)
+        _    => None
+
+fn parse_bitwise(var p: Parser) -> Expr
+    var lhs = parse_add(var p)
+    var going = true
+    while going
+        match bit_op_here(p)
+            Some(op) =>
+                let _ = taken(var p)
+                lhs = ExBinop(op: op, lhs: lhs, rhs: parse_add(var p))
+            None     =>
+                going = false
+    lhs
+
+fn parse_add(var p: Parser) -> Expr
+    var lhs = parse_mul(var p)
+    var going = true
+    while going
+        if at_punct(p, "+")
+            let _ = taken(var p)
+            lhs = ExBinop(op: BopAdd, lhs: lhs, rhs: parse_mul(var p))
+        else if at_punct(p, "-")
+            let _ = taken(var p)
+            lhs = ExBinop(op: BopSub, lhs: lhs, rhs: parse_mul(var p))
+        else
+            going = false
+    lhs
+
+fn mul_op_here(p: Parser) -> ?BinOp
+    match punct_here(p)
+        "*" => Some(BopMul)
+        "/" => Some(BopDiv)
+        "%" => Some(BopMod)
+        _   => None
+
+fn parse_mul(var p: Parser) -> Expr
+    var lhs = parse_concat(var p)
+    var going = true
+    while going
+        match mul_op_here(p)
+            Some(op) =>
+                let _ = taken(var p)
+                lhs = ExBinop(op: op, lhs: lhs, rhs: parse_concat(var p))
+            None     =>
+                going = false
+    lhs
+
+fn parse_concat(var p: Parser) -> Expr
+    var lhs = parse_unary(var p)
+    while at_punct(p, "||")
+        let _ = taken(var p)
+        lhs = ExBinop(op: BopConcat, lhs: lhs, rhs: parse_unary(var p))
+    lhs
+
+fn parse_unary(var p: Parser) -> Expr
+    if at_punct(p, "~") or at_punct(p, "-") or at_punct(p, "+")
+        let op = peek(p).text
+        let _ = taken(var p)
+        if not enter(var p)
+            return ExLiteral(value: btcell.null_cell())
+        let operand = parse_unary(var p)
+        leave(var p)
+        match op
+            "~" => ExBitNot(operand: operand)
+            "-" => negate(operand)
+            _   => operand
+    else
+        parse_primary(var p)
+
+// A negated numeric literal stays a literal, so `-5` prints as `-5` and
+// folds as one; every other operand becomes `0 - x`, which is the only
+// spelling this type has for a negation.
+fn negate(e: Expr) -> Expr
+    match e
+        ExLiteral(v) =>
+            match btcell.as_int(v)
+                Some(n) => ExLiteral(value: CInt(n: 0 - n))
+                None    =>
+                    match btcell.as_float(v)
+                        Some(f) => ExLiteral(value: CFloat(f: 0.0 - f))
+                        None    => ExBinop(op: BopSub, lhs: ExLiteral(value: CInt(n: 0)), rhs: e)
+        _            => ExBinop(op: BopSub, lhs: ExLiteral(value: CInt(n: 0)), rhs: e)
+
+// The hex digits of a blob literal as bytes.
+fn blob_bytes(hex: Str) -> [Int]
+    var out: [Int] = []
+    var i = 0
+    while i + 1 < str.len(hex)
+        let hi = hex_digit(str.byte_at_or(hex, i, '0'))
+        let lo = hex_digit(str.byte_at_or(hex, i + 1, '0'))
+        out = list.push(out, hi * 16 + lo)
+        i = i + 2
+    out
+
+fn hex_digit(b: Int) -> Int
+    match b
+        48..=57  => b - '0'
+        97..=102 => b - 'a' + 10
+        65..=70  => b - 'A' + 10
+        _        => 0
+
+// The words that open the next clause of a SELECT, or end its list.
+//
+// A reserved word is read as a name everywhere else, because a table
+// called `temp` and the `TEMP` of `CREATE TEMP TABLE` are one spelling
+// to a reader.  A word that opens a clause cannot be a name, though:
+// read as one, `SELECT FROM t` becomes a select of a column called
+// FROM, which is a statement with no error in it.
+fn clause_word(w: Str) -> Bool
+    list.contains(["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT",
+                   "OFFSET", "UNION", "INTERSECT", "EXCEPT", "ON", "USING",
+                   "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER",
+                   "AND", "OR", "AS", "BY", "ASC", "DESC", "THEN", "ELSE",
+                   "END", "WHEN", "SELECT", "WITH", "DISTINCT", "ALL", "SET",
+                   "INTO", "VALUES"],
+                   w)
+
+fn parse_primary(var p: Parser) -> Expr
+    let t = peek(p)
+    match t.kind
+        TkInt                    =>
+            let _ = taken(var p)
+            // A run of digits too long for the integer type is read as a
+            // real, which is SQLite's rule for a literal outside the range
+            // and the same answer the folder gives an overflowing sum.
+            // Answering `0` here would make `SELECT 9223372036854775808`
+            // and `SELECT 1e400` disagree about what a large number is.
+            match str.to_int(t.text)
+                Some(n) => ExLiteral(value: CInt(n: n))
+                None    => ExLiteral(value: CFloat(f: str.to_float(t.text) ?? 0.0))
+        TkFloat                  =>
+            let _ = taken(var p)
+            ExLiteral(value: CFloat(f: str.to_float(t.text) ?? 0.0))
+        TkStr                    =>
+            let _ = taken(var p)
+            ExLiteral(value: CStr(s: t.text))
+        TkBlob                   =>
+            let _ = taken(var p)
+            ExLiteral(value: CBlob(bytes: blob_bytes(t.text)))
+        TkPunct if t.text == "(" =>
+            let _ = taken(var p)
+            if at_word(p, "SELECT") or at_word(p, "WITH")
+                let inner = parse_select(var p)
+                let _ = want(var p, ")")
+                ExScalarSelect(inner: inner)
+            else
+                let e = parse_expr(var p)
+                let _ = want(var p, ")")
+                e
+        TkKeyword | TkIdent      =>
+            match word_here(p)
+                "NULL"                =>
+                    let _ = taken(var p)
+                    ExLiteral(value: CNull)
+                "CASE"                => parse_case(var p)
+                "EXISTS"              =>
+                    let _ = taken(var p)
+                    let _ = want(var p, "(")
+                    let inner = parse_select(var p)
+                    let _ = want(var p, ")")
+                    ExExists(inner: inner)
+                "CAST"                =>
+                    let _ = taken(var p)
+                    let _ = want(var p, "(")
+                    let operand = parse_expr(var p)
+                    let _ = want_word(var p, "AS")
+                    let ty = affinity_of(parse_type_name(var p))
+                    let _ = want(var p, ")")
+                    ExCast(operand: operand, ty: ty)
+                "COALESCE" | "IFNULL" =>
+                    let _ = taken(var p)
+                    let _ = want(var p, "(")
+                    ExCoalesce(args: expr_list(var p))
+                "NULLIF"              =>
+                    let _ = taken(var p)
+                    let _ = want(var p, "(")
+                    let a = parse_expr(var p)
+                    let _ = want(var p, ",")
+                    let b = parse_expr(var p)
+                    let _ = want(var p, ")")
+                    ExNullif(lhs: a, rhs: b)
+                _                     =>
+                    if t.kind == TkKeyword and clause_word(str.upper(t.text))
+                        missed(var p, "expected an expression")
+                        let _ = taken(var p)
+                        ExLiteral(value: CNull)
+                    else
+                        let _ = taken(var p)
+                        name_expr(var p, t.text)
+        _                        =>
+            missed(var p, "expected an expression")
+            let _ = taken(var p)
+            ExLiteral(value: CNull)
+
+// A comma-separated argument list, the closing paren consumed.
+fn expr_list(var p: Parser) -> [Expr]
+    var args: [Expr] = []
+    var going = true
+    while going
+        args = list.push(args, parse_expr(var p))
+        if not eat(var p, ",")
+            going = false
+    let _ = want(var p, ")")
+    args
+
+// What follows a name: a call, a qualified column, or a column.
+fn name_expr(var p: Parser, name: Str) -> Expr
+    if at_punct(p, "(")
+        parse_call(var p, name)
+    else if at_punct(p, ".")
+        let _ = taken(var p)
+        ExQualified(table: name, column: name_here(var p))
+    else
+        ExColumn(name: name)
+
+// True for a name this package reads as an aggregate rather than as a
+// scalar function.
+fn is_aggregate(name: Str) -> Bool
+    list.contains(["COUNT", "SUM", "AVG", "MIN", "MAX", "TOTAL", "MEDIAN", "GROUP_CONCAT"],
+                  str.upper(name))
+
+fn agg_kind(name: Str, distinct: Bool) -> AggKind
+    let u = str.upper(name)
+    match u
+        "COUNT"        =>
+            if distinct
+                AkCountDistinct
+            else
+                AkCountCol
+        "SUM"          => AkSum
+        "AVG"          => AkAvg
+        "MIN"          => AkMin
+        "MAX"          => AkMax
+        "GROUP_CONCAT" => AkGroupConcat
+        "TOTAL"        => AkTotal
+        _              => AkMedian
+
+// A call's argument list, and the `OVER` that turns it into a window.
+fn parse_call(var p: Parser, name: Str) -> Expr
+    let _ = taken(var p)
+    let upper = str.upper(name)
+    if upper == "COUNT" and at_punct(p, "*")
+        let _ = taken(var p)
+        let _ = want(var p, ")")
+        return ExAgg(call: AggCall { kind: AkCount, column: "*", separator: ",",
+                                     distinct: false })
+    let distinct = eat_word(var p, "DISTINCT")
+    var args: [Expr] = []
+    var separator = ","
+    var going = not at_punct(p, ")")
+    while going
+        let arg = parse_expr(var p)
+        // The second argument of `GROUP_CONCAT` is its separator and
+        // not a second column, so the test is on how many arguments
+        // have been collected rather than on which one is being read:
+        // a test on the first argument reads `group_concat(b, '-')` as
+        // a call of the separator alone and drops `b`.
+        if upper == "GROUP_CONCAT" and list.len(args) == 1
+            separator = string_here(var p, arg, "a GROUP_CONCAT separator")
+        else
+            args = list.push(args, arg)
+        if not eat(var p, ",")
+            going = false
+    let _ = want(var p, ")")
+    if at_word(p, "OVER")
+        return parse_window(var p, upper, args)
+    if is_aggregate(upper)
+        let column = if list.len(args) == 0
+            "*"
+        else
+            aggregate_column(list.first(args) ?? ExLiteral(value: CNull))
+        ExAgg(call: AggCall { kind: agg_kind(upper, distinct), column: column,
+                              separator: separator, distinct: distinct })
+    else
+        ExCall(name: upper, args: args)
+
+// `OVER (PARTITION BY … ORDER BY … ROWS BETWEEN …)`, the word consumed.
+fn parse_window(var p: Parser, name: Str, args: [Expr]) -> Expr
+    let _ = want_word(var p, "OVER")
+    let _ = want(var p, "(")
+    var partition_by: [Expr] = []
+    if at_word(p, "PARTITION")
+        let _ = taken(var p)
+        let _ = eat_word(var p, "BY")
+        var going = true
+        while going
+            partition_by = list.push(partition_by, parse_expr(var p))
+            if not eat(var p, ",")
+                going = false
+    var order_by: [OrderTerm] = []
+    if at_word(p, "ORDER")
+        let _ = taken(var p)
+        let _ = eat_word(var p, "BY")
+        order_by = parse_order_terms(var p)
+    var frame: ?Frame = None
+    if at_word(p, "ROWS") or at_word(p, "RANGE")
+        let _ = taken(var p)
+        frame = Some(parse_frame(var p))
+    let _ = want(var p, ")")
+    ExWindow(spec: WindowCall { name: name, args: args, partition_by: partition_by,
+                                order_by: order_by, frame: frame })
+
+// `BETWEEN <start> AND <end>` or one bound alone.  -1 is UNBOUNDED.
+fn parse_frame(var p: Parser) -> Frame
+    var preceding = 0
+    var following = 0
+    if eat_word(var p, "BETWEEN")
+        let start = parse_bound(var p)
+        match start
+            Some(n) =>
+                preceding = n
+            None    => ()
+        let _ = want_word(var p, "AND")
+        let end = parse_bound(var p)
+        match end
+            Some(n) =>
+                following = n
+            None    => ()
+    else
+        let only = parse_bound(var p)
+        match only
+            Some(n) =>
+                preceding = n
+            None    => ()
+    Frame { preceding: preceding, following: following }
+
+// One frame bound, as a row offset.  `None` is CURRENT ROW, which is 0
+// backward and 0 forward alike.
+fn parse_bound(var p: Parser) -> ?Int
+    if eat_word(var p, "UNBOUNDED")
+        if eat_word(var p, "PRECEDING")
+            return Some(0 - 1)
+        let _ = eat_word(var p, "FOLLOWING")
+        return Some(0 - 1)
+    if eat_word(var p, "CURRENT")
+        let _ = eat_word(var p, "ROW")
+        return None
+    let n = int_here(var p)
+    let _ = eat_word(var p, "PRECEDING")
+    let _ = eat_word(var p, "FOLLOWING")
+    Some(n)
+
+// `CASE`, searched or simple.  The simple form becomes the searched one
+// with `base = value` for each condition, which is what it means.
+fn parse_case(var p: Parser) -> Expr
+    let _ = want_word(var p, "CASE")
+    var base: ?Expr = None
+    if not at_word(p, "WHEN")
+        base = Some(parse_expr(var p))
+    var conditions: [Expr] = []
+    var results: [Expr] = []
+    while at_word(p, "WHEN")
+        let _ = taken(var p)
+        let when = parse_expr(var p)
+        let _ = want_word(var p, "THEN")
+        results = list.push(results, parse_expr(var p))
+        match base
+            Some(b) =>
+                conditions = list.push(conditions, ExCompare(op: OpEq, lhs: b, rhs: when))
+            None    =>
+                conditions = list.push(conditions, when)
+    var otherwise: ?Expr = None
+    if at_word(p, "ELSE")
+        let _ = taken(var p)
+        otherwise = Some(parse_expr(var p))
+    let _ = want_word(var p, "END")
+    ExCase(conditions: conditions, results: results, otherwise: otherwise)
+
+fn parse_order_terms(var p: Parser) -> [OrderTerm]
+    var terms: [OrderTerm] = []
+    var going = true
+    while going
+        let key = parse_expr(var p)
+        let descending = eat_word(var p, "DESC")
+        let _ = eat_word(var p, "ASC")
+        terms = list.push(terms, OrderTerm { key: key, descending: descending })
+        if not eat(var p, ",")
+            going = false
+    terms
+
+// A type name, parentheses and all, so that `affinity_of` sees the
+// spelling SQLite would.
+fn parse_type_name(var p: Parser) -> Str
+    let t = peek(p)
+    var name = ""
+    if t.kind == TkIdent or t.kind == TkKeyword
+        p.at = p.at + 1
+        name = t.text
+    else
+        missed(var p, "expected a type name")
+    if not at_punct(p, "(")
+        return name
+    let _ = taken(var p)
+    name = name + "("
+    var going = true
+    while going
+        let d = peek(p)
+        if d.kind == TkInt
+            let _ = taken(var p)
+            name = name + d.text
+            if eat(var p, ",")
+                name = name + ","
+            else if eat(var p, ")")
+                // The size is one number: the `)` is the size's own and
+                // has to be taken here.  Left for the caller — which is
+                // looking for the `)` that closes the column list — it
+                // closes the column list instead, and the statement's
+                // own `)` is then read as text after the statement.
+                going = false
+            else
+                missed(var p, "expected `,` or `)` after a type size")
+                going = false
+        else if eat(var p, ")")
+            going = false
+        else
+            missed(var p, "expected a type size")
+            going = false
+    name + ")"
+
+// The parser's position in a SELECT.
+fn parse_select(var p: Parser) -> Select
+    var ctes: [Cte] = []
+    if at_word(p, "WITH")
+        let _ = taken(var p)
+        let recursive = eat_word(var p, "RECURSIVE")
+        var going = true
+        while going
+            let name = name_here(var p)
+            var columns: [Str] = []
+            if eat(var p, "(")
+                columns = name_list(var p)
+                let _ = want(var p, ")")
+            let _ = want_word(var p, "AS")
+            let _ = want(var p, "(")
+            let body = parse_select(var p)
+            let _ = want(var p, ")")
+            ctes = list.push(ctes, Cte { name: name, columns: columns,
+                                         recursive: recursive, body: body })
+            if not eat(var p, ",")
+                going = false
+    let first = parse_select_core(var p, ctes)
+    var arms: [SetArm] = []
+    var going = true
+    while going
+        match set_op_here(p)
+            Some(op) =>
+                let _ = taken(var p)
+                let all = eat_word(var p, "ALL")
+                arms = list.push(arms, SetArm { op: op, all: all, select: parse_select_core(var p, ctes) })
+            None     =>
+                going = false
+    var order_by: [OrderTerm] = []
+    if at_word(p, "ORDER")
+        let _ = taken(var p)
+        let _ = eat_word(var p, "BY")
+        order_by = parse_order_terms(var p)
+    var limit: ?Int = None
+    var offset: ?Int = None
+    if at_word(p, "LIMIT")
+        let _ = taken(var p)
+        limit = Some(int_here(var p))
+        if at_word(p, "OFFSET")
+            let _ = taken(var p)
+            offset = Some(int_here(var p))
+    Select { from: first.from, as_name: first.as_name, joins: first.joins,
+             distinct: first.distinct, selection: first.selection,
+             where_clause: first.where_clause, group_by: first.group_by,
+             having: first.having, order_by: order_by, limit: limit, offset: offset,
+             ctes: first.ctes, set_arms: arms }
+
+fn set_op_here(p: Parser) -> ?SetOp
+    match word_here(p)
+        "UNION"     => Some(SoUnion)
+        "INTERSECT" => Some(SoIntersect)
+        "EXCEPT"    => Some(SoExcept)
+        _           => None
+
+// One SELECT, without its tail: a compound's ORDER BY belongs to the
+// whole chain and is read once, after the last arm.
+fn parse_select_core(var p: Parser, ctes: [Cte]) -> Select
+    let _ = want_word(var p, "SELECT")
+    let distinct = eat_word(var p, "DISTINCT")
+    let selection = parse_selection(var p)
+    var source = SrcTable(name: "")
+    var as_name: ?Str = None
+    var joins: [Join] = []
+    if at_word(p, "FROM")
+        let _ = taken(var p)
+        source = parse_source(var p)
+        as_name = parse_alias(var p)
+        joins = parse_joins(var p)
+    var where_clause: ?Expr = None
+    if at_word(p, "WHERE")
+        let _ = taken(var p)
+        where_clause = Some(parse_expr(var p))
+    var group_by: [Str] = []
+    if at_word(p, "GROUP")
+        let _ = taken(var p)
+        let _ = eat_word(var p, "BY")
+        group_by = name_list(var p)
+    var having: ?Expr = None
+    if at_word(p, "HAVING")
+        let _ = taken(var p)
+        having = Some(parse_expr(var p))
+    Select { from: source, as_name: as_name, joins: joins, distinct: distinct,
+             selection: selection, where_clause: where_clause, group_by: group_by,
+             having: having, order_by: [], limit: None, offset: None, ctes: ctes, set_arms: [] }
+
+// `AS alias`, or the bare alias SQL allows where a clause keyword cannot
+// be mistaken for one.
+fn parse_alias(var p: Parser) -> ?Str
+    if at_word(p, "AS")
+        let _ = taken(var p)
+        return Some(name_here(var p))
+    let t = peek(p)
+    // `NATURAL` is not a reserved word here, so `FROM t NATURAL JOIN p`
+    // reaches this rule with the cursor on it.  Taking it as an alias
+    // reads the statement as a join of a table called `NATURAL`, which
+    // is a different statement from the one that was typed; the word is
+    // left for `parse_join`, which refuses the form.
+    if t.kind == TkIdent and not (str.upper(t.text) == "NATURAL" and at_word_after(p, 1, "JOIN"))
+        p.at = p.at + 1
+        Some(t.text)
+    else
+        None
+
+fn parse_source(var p: Parser) -> Source
+    if at_punct(p, "(")
+        let _ = taken(var p)
+        let inner = parse_select(var p)
+        let _ = want(var p, ")")
+        SrcSelect(inner: inner)
+    else
+        SrcTable(name: name_here(var p))
+
+fn parse_joins(var p: Parser) -> [Join]
+    var joins: [Join] = []
+    var going = true
+    while going
+        if eat(var p, ",")
+            let source = parse_source(var p)
+            let called = parse_alias(var p)
+            joins = list.push(joins, Join { kind: JkInner, source: source, as_name: called,
+                                            on: ExLiteral(value: CInt(n: 1)), using: [] })
+        else if join_starts(p)
+            joins = list.push(joins, parse_join(var p))
+        else
+            going = false
+    joins
+
+fn join_starts(p: Parser) -> Bool
+    at_any(p, ["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL"])
+
+fn parse_join(var p: Parser) -> Join
+    var kind = JkInner
+    if at_word(p, "NATURAL")
+        unsupported(var p, "NATURAL JOIN")
+        let _ = taken(var p)
+    match word_here(p)
+        "LEFT"            =>
+            kind = JkLeft
+            let _ = taken(var p)
+            let _ = eat_word(var p, "OUTER")
+        "RIGHT"           =>
+            kind = JkRight
+            let _ = taken(var p)
+            let _ = eat_word(var p, "OUTER")
+        "FULL"            =>
+            kind = JkFull
+            let _ = taken(var p)
+            let _ = eat_word(var p, "OUTER")
+        "INNER" | "CROSS" =>
+            let _ = taken(var p)
+        _                 => ()
+    let _ = want_word(var p, "JOIN")
+    let source = parse_source(var p)
+    let called = parse_alias(var p)
+    var on = ExLiteral(value: CInt(n: 1))
+    var using: [Str] = []
+    if at_word(p, "ON")
+        let _ = taken(var p)
+        on = parse_expr(var p)
+    else if at_word(p, "USING")
+        let _ = taken(var p)
+        let _ = want(var p, "(")
+        using = name_list(var p)
+        let _ = want(var p, ")")
+    Join { kind: kind, source: source, as_name: called, on: on, using: using }
+
+// The select list, as a shape the executor has a path for.
+fn parse_selection(var p: Parser) -> Selection
+    if eat(var p, "*")
+        return SelStar
+    selection_of(parse_items(var p))
+
+fn parse_items(var p: Parser) -> [SelItem]
+    var items: [SelItem] = []
+    var going = true
+    while going
+        items = list.push(items, parse_item(var p))
+        if not eat(var p, ",")
+            going = false
+    items
+
+fn parse_item(var p: Parser) -> SelItem
+    let e = parse_expr(var p)
+    let called = parse_alias(var p)
+    var item = SiExpr(value: e)
+    match e
+        ExColumn(name) =>
+            item = SiColumn(name: name)
+        ExAgg(call)    =>
+            item = SiAgg(call: call)
+        _              => ()
+    match called
+        Some(a) => SiAliased(item: item, as_name: a)
+        None    => item
+
+// A bare column list is `SelColumns` and a lone aggregate is `SelAgg`;
+// anything mixed, computed or aliased is the general form.
+fn selection_of(items: [SelItem]) -> Selection
+    var names: [Str] = []
+    var plain = true
+    var agg: ?AggCall = None
+    for it in items
+        match it
+            SiColumn(name) =>
+                if agg == None
+                    names = list.push(names, name)
+                else
+                    // cov: skip — the aggregate is set only for a one-item list, so no column follows it
+                    plain = false
+            SiAgg(call)    =>
+                if agg == None and list.len(items) == 1
+                    agg = Some(call)
+                else
+                    plain = false
+            _              =>
+                plain = false
+    match agg
+        Some(call) => SelAgg(call: call)
+        None       =>
+            if plain
+                SelColumns(names: names)
+            else
+                SelItems(items: items)
+
+// `DEFAULT`, whose value has to be a literal the schema can carry.
+fn default_here(var p: Parser) -> ?btcell.Cell
+    let e = parse_bitwise(var p)
+    match e
+        ExLiteral(v) => Some(v)
+        _            =>
+            unsupported(var p, "a DEFAULT that is not a literal")
+            None
+
+fn conflict_here(var p: Parser) -> ConflictAction
+    match word_here(p)
+        "REPLACE"  =>
+            let _ = taken(var p)
+            CaReplace
+        "IGNORE"   =>
+            let _ = taken(var p)
+            CaIgnore
+        "FAIL"     =>
+            let _ = taken(var p)
+            CaFail
+        "ROLLBACK" =>
+            let _ = taken(var p)
+            CaRollback
+        _          =>
+            let _ = eat_word(var p, "ABORT")
+            CaAbort
+
+fn parse_assignments(var p: Parser) -> [Assignment]
+    var sets: [Assignment] = []
+    var going = true
+    while going
+        let column = name_here(var p)
+        let _ = want(var p, "=")
+        sets = list.push(sets, Assignment { column: column, value: parse_expr(var p) })
+        if not eat(var p, ",")
+            going = false
+    sets
+
+fn parse_upsert(var p: Parser) -> Upsert
+    var target: [Str] = []
+    if eat(var p, "(")
+        target = name_list(var p)
+        let _ = want(var p, ")")
+    var sets: [Assignment] = []
+    var where_clause: ?Expr = None
+    let _ = want_word(var p, "DO")
+    if eat_word(var p, "NOTHING")
+        return Upsert { target: target, set: sets, where_clause: where_clause }
+    let _ = want_word(var p, "UPDATE")
+    let _ = want_word(var p, "SET")
+    sets = parse_assignments(var p)
+    if at_word(p, "WHERE")
+        let _ = taken(var p)
+        where_clause = Some(parse_expr(var p))
+    Upsert { target: target, set: sets, where_clause: where_clause }
+
+fn parse_insert(var p: Parser) -> Insert
+    var conflict = CaAbort
+    if at_word(p, "REPLACE")
+        let _ = taken(var p)
+        conflict = CaReplace
+    else
+        let _ = want_word(var p, "INSERT")
+        if at_word(p, "OR") and eat_word(var p, "OR")
+            conflict = conflict_here(var p)
+    let _ = eat_word(var p, "INTO")
+    let table = name_here(var p)
+    var columns: [Str] = []
+    if eat(var p, "(")
+        columns = name_list(var p)
+        let _ = want(var p, ")")
+    var rows: [[Expr]] = []
+    var source: ?Select = None
+    var default_values = false
+    match word_here(p)
+        "VALUES"          =>
+            let _ = taken(var p)
+            var going = true
+            while going
+                let _ = want(var p, "(")
+                var row: [Expr] = []
+                if not at_punct(p, ")")
+                    var more = true
+                    while more
+                        row = list.push(row, parse_expr(var p))
+                        if not eat(var p, ",")
+                            more = false
+                let _ = want(var p, ")")
+                rows = list.push(rows, row)
+                if not eat(var p, ",")
+                    going = false
+        "DEFAULT"         =>
+            let _ = taken(var p)
+            let _ = eat_word(var p, "VALUES")
+            default_values = true
+        "SELECT" | "WITH" =>
+            source = Some(parse_select(var p))
+        _                 => missed(var p, "expected VALUES, DEFAULT VALUES or a SELECT")
+    var upsert: ?Upsert = None
+    if at_word(p, "ON")
+        let _ = taken(var p)
+        let _ = eat_word(var p, "CONFLICT")
+        upsert = Some(parse_upsert(var p))
+    var returning: [SelItem] = []
+    if at_word(p, "RETURNING")
+        let _ = taken(var p)
+        returning = parse_items(var p)
+    Insert { table: table, columns: columns, rows: rows, source: source,
+             default_values: default_values, conflict: conflict, upsert: upsert,
+             returning: returning }
+
+// The tail every DML statement may carry.
+fn parse_returning(var p: Parser) -> [SelItem]
+    if not at_word(p, "RETURNING")
+        return []
+    let _ = taken(var p)
+    parse_items(var p)
+
+fn parse_where(var p: Parser) -> ?Expr
+    if not at_word(p, "WHERE")
+        return None
+    let _ = taken(var p)
+    Some(parse_expr(var p))
+
+fn parse_update(var p: Parser) -> Stmt
+    let _ = want_word(var p, "UPDATE")
+    if at_word(p, "OR") and eat_word(var p, "OR")
+        unsupported(var p, "an OR clause on UPDATE")
+        let _ = conflict_here(var p)
+    let table = name_here(var p)
+    var sets: [Assignment] = []
+    if at_word(p, "SET")
+        let _ = taken(var p)
+        sets = parse_assignments(var p)
+    else
+        missed(var p, "expected SET")
+    StUpdate(table: table, sets: sets, where_clause: parse_where(var p),
+             returning: parse_returning(var p))
+
+fn parse_delete(var p: Parser) -> Stmt
+    let _ = want_word(var p, "DELETE")
+    let _ = eat_word(var p, "FROM")
+    let table = name_here(var p)
+    StDelete(table: table, where_clause: parse_where(var p), returning: parse_returning(var p))
+
+fn ref_action(var p: Parser) -> RefAction
+    match word_here(p)
+        "CASCADE"  =>
+            let _ = taken(var p)
+            RaCascade
+        "RESTRICT" =>
+            let _ = taken(var p)
+            RaRestrict
+        "SET"      =>
+            let _ = taken(var p)
+            if eat_word(var p, "NULL")
+                RaSetNull
+            else
+                let _ = eat_word(var p, "DEFAULT")
+                RaSetDefault
+        _          =>
+            let _ = eat_word(var p, "NO")
+            let _ = eat_word(var p, "ACTION")
+            RaNoAction
+
+// The table-level constraints, gathered while the column list is read.
+struct TableConstraints
+    var checks: [Expr]
+    var foreign_keys: [ForeignKey]
+
+fn parse_table_constraint(var p: Parser, var out: TableConstraints)
+    match word_here(p)
+        "CHECK"              =>
+            let _ = taken(var p)
+            let _ = want(var p, "(")
+            out.checks = list.push(out.checks, parse_expr(var p))
+            let _ = want(var p, ")")
+        "FOREIGN"            =>
+            let _ = taken(var p)
+            let _ = eat_word(var p, "KEY")
+            let _ = want(var p, "(")
+            let columns = name_list(var p)
+            let _ = want(var p, ")")
+            let _ = want_word(var p, "REFERENCES")
+            let parent_table = name_here(var p)
+            var parent_columns: [Str] = []
+            if eat(var p, "(")
+                parent_columns = name_list(var p)
+                let _ = want(var p, ")")
+            var on_delete = RaNoAction
+            var on_update = RaNoAction
+            var deferred = false
+            var going = true
+            while going
+                match word_here(p)
+                    "ON"         =>
+                        let _ = taken(var p)
+                        if at_word(p, "DELETE") and eat_word(var p, "DELETE")
+                            on_delete = ref_action(var p)
+                        else if at_word(p, "UPDATE") and eat_word(var p, "UPDATE")
+                            on_update = ref_action(var p)
+                        else
+                            missed(var p, "expected DELETE or UPDATE after ON")
+                            going = false
+                    "DEFERRABLE" =>
+                        let _ = taken(var p)
+                        deferred = true
+                        let _ = eat_word(var p, "INITIALLY")
+                        let _ = eat_word(var p, "DEFERRED")
+                    "NOT"        =>
+                        let _ = taken(var p)
+                        let _ = eat_word(var p, "DEFERRABLE")
+                        let _ = eat_word(var p, "INITIALLY")
+                        let _ = eat_word(var p, "IMMEDIATE")
+                    _            =>
+                        going = false
+            out.foreign_keys = list.push(out.foreign_keys, ForeignKey {
+                columns: columns, parent_table: parent_table, parent_columns: parent_columns,
+                on_delete: on_delete, on_update: on_update, deferred: deferred })
+        "CONSTRAINT"         =>
+            let _ = taken(var p)
+            let _ = name_here(var p)
+            parse_table_constraint(var p, var out)
+        "PRIMARY" | "UNIQUE" =>
+            unsupported(var p, "a table-level " + str.upper(peek(p).text) + " constraint")
+            skip_to_item_end(var p)
+        _                    =>
+            missed(var p, "expected a column definition or a table constraint")
+            skip_to_item_end(var p)
+
+// One column definition, constraints and all.
+fn parse_coldef(var p: Parser) -> ColDef
+    let name = name_here(var p)
+    let ty = affinity_of(parse_type_name(var p))
+    var not_null = false
+    var unique = false
+    var primary_key = false
+    var auto_increment = false
+    var default_value: ?btcell.Cell = None
+    var check: ?Expr = None
+    var going = true
+    while going
+        match word_here(p)
+            "NOT"           =>
+                let _ = taken(var p)
+                not_null = true
+                let _ = eat_word(var p, "NULL")
+            "NULL"          =>
+                let _ = taken(var p)
+                not_null = false
+            "UNIQUE"        =>
+                let _ = taken(var p)
+                unique = true
+            "PRIMARY"       =>
+                let _ = taken(var p)
+                primary_key = true
+                let _ = eat_word(var p, "KEY")
+            "AUTOINCREMENT" =>
+                let _ = taken(var p)
+                auto_increment = true
+            "DEFAULT"       =>
+                let _ = taken(var p)
+                default_value = default_here(var p)
+            "CHECK"         =>
+                let _ = taken(var p)
+                let _ = want(var p, "(")
+                check = Some(parse_expr(var p))
+                let _ = want(var p, ")")
+            "CONSTRAINT"    =>
+                let _ = taken(var p)
+                let _ = name_here(var p)
+            "COLLATE"       =>
+                let _ = taken(var p)
+                let _ = name_here(var p)
+            "REFERENCES"    =>
+                let _ = taken(var p)
+                unsupported(var p, "a column-level REFERENCES")
+                skip_to_item_end(var p)
+            _               =>
+                going = false
+    ColDef { name: name, ty: ty, not_null: not_null or primary_key, unique: unique or primary_key,
+             primary_key: primary_key, auto_increment: auto_increment,
+             default_value: default_value, check: check }
+
+fn parse_create_table(var p: Parser) -> Stmt
+    let _ = want_word(var p, "TABLE")
+    let if_not_exists = eat_if_not_exists(var p)
+    let name = name_here(var p)
+    var columns: [ColDef] = []
+    var constraints = TableConstraints { checks: [], foreign_keys: [] }
+    let _ = want(var p, "(")
+    var going = true
+    while going
+        if eat(var p, ")")
+            going = false
+        else if peek(p).kind == TkEnd
+            // A column list with no `)` before the end of the input
+            // stops here; without this the loop walks past `TkEnd`
+            // forever, reporting a column definition per pass.
+            let _ = want(var p, ")")
+            going = false
+        else
+            let before = p.at
+            if at_any(p, ["PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"])
+                parse_table_constraint(var p, var constraints)
+            else
+                columns = list.push(columns, parse_coldef(var p))
+            if p.at == before
+                missed(var p, "expected a column definition")
+                p.at = p.at + 1
+            if going
+                let _ = eat(var p, ",")
+    StCreateTable(name: name, columns: columns, checks: constraints.checks,
+                  foreign_keys: constraints.foreign_keys, if_not_exists: if_not_exists)
+
+fn parse_create_index(var p: Parser, unique: Bool) -> Stmt
+    let _ = want_word(var p, "INDEX")
+    let _ = eat_if_not_exists(var p)
+    let name = name_here(var p)
+    let _ = want_word(var p, "ON")
+    let table = name_here(var p)
+    var columns: [Str] = []
+    var descending: [Bool] = []
+    let _ = want(var p, "(")
+    var going = true
+    while going
+        columns = list.push(columns, name_here(var p))
+        let desc = eat_word(var p, "DESC")
+        let _ = eat_word(var p, "ASC")
+        descending = list.push(descending, desc)
+        if not eat(var p, ",")
+            going = false
+    let _ = want(var p, ")")
+    StCreateIndex(name: name, table: table, columns: columns,
+                  descending: descending, unique: unique)
+
+fn parse_create_view(var p: Parser) -> Stmt
+    let _ = want_word(var p, "VIEW")
+    let _ = eat_if_not_exists(var p)
+    let name = name_here(var p)
+    let _ = want_word(var p, "AS")
+    StCreateView(name: name, body: parse_select(var p))
+
+fn parse_create_trigger(var p: Parser) -> Stmt
+    let _ = want_word(var p, "TRIGGER")
+    let _ = eat_if_not_exists(var p)
+    let name = name_here(var p)
+    var timing = TtBefore
+    if eat_word(var p, "AFTER")
+        timing = TtAfter
+    else if at_word(p, "INSTEAD") and eat_word(var p, "INSTEAD")
+        timing = TtInsteadOf
+        let _ = eat_word(var p, "OF")
+    else
+        let _ = eat_word(var p, "BEFORE")
+    var event = TeInsert
+    var update_columns: [Str] = []
+    match word_here(p)
+        "INSERT" =>
+            let _ = taken(var p)
+            event = TeInsert
+        "DELETE" =>
+            let _ = taken(var p)
+            event = TeDelete
+        "UPDATE" =>
+            let _ = taken(var p)
+            event = TeUpdate
+            if eat_word(var p, "OF")
+                update_columns = name_list(var p)
+        _        => missed(var p, "expected INSERT, UPDATE or DELETE in the trigger")
+    let _ = want_word(var p, "ON")
+    let table = name_here(var p)
+    if eat_word(var p, "FOR")
+        let _ = eat_word(var p, "EACH")
+        let _ = eat_word(var p, "ROW")
+    var when_clause: ?Expr = None
+    if at_word(p, "WHEN")
+        let _ = taken(var p)
+        when_clause = Some(parse_expr(var p))
+    var body: [Stmt] = []
+    if eat_word(var p, "BEGIN")
+        var going = true
+        while going
+            while eat(var p, ";")
+                let _ = ()
+            if at_word(p, "END") or peek(p).kind == TkEnd
+                going = false
+            else
+                body = list.push(body, parse_stmt(var p))
+        let _ = want_word(var p, "END")
+    else
+        missed(var p, "expected BEGIN in the trigger body")
+    StCreateTrigger(trigger: Trigger { name: name, table: table, timing: timing,
+                                       event: event, update_columns: update_columns,
+                                       when_clause: when_clause, body: body })
+
+fn parse_create(var p: Parser) -> Stmt
+    let _ = want_word(var p, "CREATE")
+    let _ = eat_word(var p, "TEMP")
+    let _ = eat_word(var p, "TEMPORARY")
+    match word_here(p)
+        "UNIQUE"  =>
+            let _ = taken(var p)
+            parse_create_index(var p, true)
+        "TABLE"   => parse_create_table(var p)
+        "INDEX"   => parse_create_index(var p, false)
+        "VIEW"    => parse_create_view(var p)
+        "TRIGGER" => parse_create_trigger(var p)
+        _         =>
+            missed(var p, "expected TABLE, INDEX, VIEW or TRIGGER after CREATE")
+            skip_to_stmt_end(var p)
+            StBegin
+
+fn parse_drop(var p: Parser) -> Stmt
+    let _ = want_word(var p, "DROP")
+    // `IF EXISTS` belongs after the object type — `DROP TABLE IF EXISTS
+    // t` — so it is read once the type is known and not before.
+    match word_here(p)
+        "TABLE"   =>
+            let _ = taken(var p)
+            let if_exists = eat_if_exists(var p)
+            StDropTable(name: name_here(var p), if_exists: if_exists)
+        "INDEX"   =>
+            let _ = taken(var p)
+            let if_exists = eat_if_exists(var p)
+            StDropIndex(name: name_here(var p), if_exists: if_exists)
+        "VIEW"    =>
+            let _ = taken(var p)
+            let if_exists = eat_if_exists(var p)
+            StDropView(name: name_here(var p), if_exists: if_exists)
+        "TRIGGER" =>
+            let _ = taken(var p)
+            let if_exists = eat_if_exists(var p)
+            StDropTrigger(name: name_here(var p), if_exists: if_exists)
+        _         =>
+            missed(var p, "expected TABLE, INDEX, VIEW or TRIGGER after DROP")
+            StBegin
+
+fn parse_alter(var p: Parser) -> Stmt
+    let _ = want_word(var p, "ALTER")
+    let _ = want_word(var p, "TABLE")
+    let name = name_here(var p)
+    match word_here(p)
+        "ADD"    =>
+            let _ = taken(var p)
+            let _ = eat_word(var p, "COLUMN")
+            StAlterTable(name: name, action: AaAddColumn(column: parse_coldef(var p)))
+        "RENAME" =>
+            let _ = taken(var p)
+            if eat_word(var p, "TO")
+                return StAlterTable(name: name, action: AaRenameTable(new_name: name_here(var p)))
+            let _ = eat_word(var p, "COLUMN")
+            let old_name = name_here(var p)
+            let _ = want_word(var p, "TO")
+            StAlterTable(name: name, action: AaRenameColumn(old_name: old_name,
+                                                            new_name: name_here(var p)))
+        "DROP"   =>
+            let _ = taken(var p)
+            let _ = eat_word(var p, "COLUMN")
+            StAlterTable(name: name, action: AaDropColumn(name: name_here(var p)))
+        _        =>
+            missed(var p, "expected ADD, RENAME or DROP after ALTER TABLE")
+            StBegin
+
+fn parse_stmt(var p: Parser) -> Stmt
+    match word_here(p)
+        "SELECT" | "WITH"    => StSelect(select: parse_select(var p))
+        "VALUES"             =>
+            unsupported(var p, "a standalone VALUES statement")
+            skip_to_stmt_end(var p)
+            StBegin
+        "CREATE"             => parse_create(var p)
+        "DROP"               => parse_drop(var p)
+        "ALTER"              => parse_alter(var p)
+        "INSERT" | "REPLACE" => StInsert(insert: parse_insert(var p))
+        "UPDATE"             => parse_update(var p)
+        "DELETE"             => parse_delete(var p)
+        "BEGIN"              =>
+            let _ = taken(var p)
+            let _ = eat_word(var p, "DEFERRED")
+            let _ = eat_word(var p, "IMMEDIATE")
+            let _ = eat_word(var p, "EXCLUSIVE")
+            let _ = eat_word(var p, "TRANSACTION")
+            StBegin
+        "COMMIT" | "END"     =>
+            let _ = taken(var p)
+            let _ = eat_word(var p, "TRANSACTION")
+            StCommit
+        "ROLLBACK"           =>
+            let _ = taken(var p)
+            let _ = eat_word(var p, "TRANSACTION")
+            if eat_word(var p, "TO")
+                let _ = eat_word(var p, "SAVEPOINT")
+                StRollbackTo(name: name_here(var p))
+            else
+                StRollback
+        "SAVEPOINT"          =>
+            let _ = taken(var p)
+            StSavepoint(name: name_here(var p))
+        "RELEASE"            =>
+            let _ = taken(var p)
+            let _ = eat_word(var p, "SAVEPOINT")
+            StRelease(name: name_here(var p))
+        "PRAGMA"             =>
+            let _ = taken(var p)
+            let name = name_here(var p)
+            var value = ""
+            if eat(var p, "=")
+                value = peek(p).text
+                let _ = taken(var p)
+            else if eat(var p, "(")
+                value = peek(p).text
+                let _ = taken(var p)
+                let _ = want(var p, ")")
+            StPragma(name: name, value: value)
+        "ANALYZE"            =>
+            let _ = taken(var p)
+            var table = ""
+            let t = peek(p)
+            if t.kind == TkIdent or t.kind == TkKeyword
+                table = name_here(var p)
+            StAnalyze(table: table)
+        "EXPLAIN"            =>
+            let _ = taken(var p)
+            let _ = eat_word(var p, "QUERY")
+            let _ = eat_word(var p, "PLAN")
+            let analyze = eat_word(var p, "ANALYZE")
+            StExplain(inner: parse_select(var p), analyze: analyze)
+        _                    =>
+            missed(var p, "not a statement this engine accepts")
+            let _ = taken(var p)
+            StBegin
+
 // Parse one statement.
 //
 // The parser recovers: it returns a statement AND a list of errors, so
 // a caller can report several problems in one pass rather than one per
 // run.  A non-empty `errors` means the statement is not trustworthy.
 pub fn parse(src: Str) -> Parsed
-    todo("sql-engine-nv.sqlast.parse")
+    parse_tokens(sqltok.lex(src), src)
 
 // Parse a statement from tokens already lexed.
 //
@@ -454,7 +1989,17 @@ pub fn parse(src: Str) -> Parsed
 // before parsing — see `sqlengine.substitute_now` — so this is the
 // entry that does not re-lex.
 pub fn parse_tokens(toks: [sqltok.Token], src: Str) -> Parsed
-    todo("sql-engine-nv.sqlast.parse_tokens")
+    var p = Parser { toks: toks, at: 0, src: src, errors: [], depth: 0 }
+    let stmt = parse_stmt(var p)
+    while eat(var p, ";")
+        let _ = ()
+    if peek(p).kind != TkEnd
+        if at_word(p, "FOR")
+            unsupported(var p, "FOR UPDATE")
+        else
+            missed(var p, "unexpected text after the statement")
+        skip_to_stmt_end(var p)
+    Parsed { stmt: stmt, errors: p.errors }
 
 // A parsed statement and everything that was wrong with it.
 pub struct Parsed
@@ -466,7 +2011,487 @@ pub struct Parsed
 // Public for the same reason `sqltok.keywords` is: it is the dialect,
 // and a tool that completes SQL for this engine needs the list.
 pub fn builtins() -> [Str]
-    todo("sql-engine-nv.sqlast.builtins")
+    ["ABS", "CAST", "CEIL", "CHAR", "COALESCE", "DATE", "DATETIME", "EXP",
+     "FLOOR", "HEX", "IFNULL", "IIF", "INSTR", "LENGTH", "LOG", "LOWER",
+     "LTRIM", "MOD", "NULLIF", "POW", "REPLACE", "ROUND", "RTRIM", "SIGN",
+     "SQRT", "STRFTIME", "SUBSTR", "TIME", "TRIM", "TYPEOF", "UNICODE",
+     "UPPER"]
+
+// The name a `ColType` prints as, which is the spelling its own
+// affinity is computed from, so a cast survives the round trip.
+fn coltype_text(ty: ColType) -> Str
+    match ty
+        CtInteger => "INTEGER"
+        CtReal    => "REAL"
+        CtText    => "TEXT"
+        CtBlob    => "BLOB"
+        CtNumeric => "NUMERIC"
+
+fn cmp_text(op: CmpOp) -> Str
+    match op
+        OpEq => "="
+        OpNe => "<>"
+        OpLt => "<"
+        OpGt => ">"
+        OpLe => "<="
+        OpGe => ">="
+
+fn binop_text(op: BinOp) -> Str
+    match op
+        BopAdd    => "+"
+        BopSub    => "-"
+        BopMul    => "*"
+        BopDiv    => "/"
+        BopMod    => "%"
+        BopConcat => "||"
+        BopBitAnd => "&"
+        BopBitOr  => "|"
+        BopShl    => "<<"
+        BopShr    => ">>"
+
+fn agg_name(k: AggKind) -> Str
+    match k
+        AkCount         => "COUNT"
+        AkCountCol      => "COUNT"
+        AkCountDistinct => "COUNT"
+        AkSum           => "SUM"
+        AkAvg           => "AVG"
+        AkMin           => "MIN"
+        AkMax           => "MAX"
+        AkGroupConcat   => "GROUP_CONCAT"
+        AkTotal         => "TOTAL"
+        AkMedian        => "MEDIAN"
+
+fn agg_text(c: AggCall) -> Str
+    var args = c.column
+    if c.kind == AkCountDistinct or c.distinct
+        args = "DISTINCT " + args
+    if c.kind == AkGroupConcat and c.separator != ","
+        args = args + ", '" + str.replace(c.separator, "'", "''") + "'"
+    agg_name(c.kind) + "(" + args + ")"
+
+// An operand of an operator, parenthesised so that the tree survives a
+// round trip through its own printed form.
+fn operand(e: Expr) -> Str
+    render_expr(e, true)
+
+fn bracket(nested: Bool, inner: Str) -> Str
+    if nested
+        "(" + inner + ")"
+    else
+        inner
+
+// The word between the operator and the value of a comparison against
+// NULL, where SQL has no plain operator to write.
+fn null_test_text(negated: Bool) -> Str
+    if negated
+        " IS NOT NULL"
+    else
+        " IS NULL"
+
+fn distinct_text(negated: Bool) -> Str
+    if negated
+        " IS NOT DISTINCT FROM "
+    else
+        " IS DISTINCT FROM "
+
+fn like_word(glob: Bool, negated: Bool) -> Str
+    var out = " "
+    if negated
+        out = out + "NOT "
+    if glob
+        out = out + "GLOB "
+    else
+        out = out + "LIKE "
+    out
+
+fn between_word(negated: Bool) -> Str
+    if negated
+        " NOT BETWEEN "
+    else
+        " BETWEEN "
+
+fn in_word(negated: Bool) -> Str
+    if negated
+        " NOT IN "
+    else
+        " IN "
+
+fn quote_str(s: Str) -> Str
+    "'" + str.replace(s, "'", "''") + "'"
+
+// An expression list, as it appears inside a call's parentheses.
+fn args_text(args: [Expr]) -> Str
+    var parts: [Str] = list.map(args, a => show_expr(a))
+    str.join(parts, ", ")
+
+fn order_text(order_by: [OrderTerm]) -> Str
+    var parts: [Str] = []
+    for t in order_by
+        var one = show_expr(t.key)
+        if t.descending
+            one = one + " DESC"
+        parts = list.push(parts, one)
+    str.join(parts, ", ")
+
+// One frame bound in the direction it was written.
+fn bound_text(n: Int, word: Str) -> Str
+    if n < 0
+        "UNBOUNDED " + word
+    else if n == 0
+        "CURRENT ROW"
+    else
+        str.from_int(n) + " " + word
+
+fn frame_text(f: Frame) -> Str
+    "ROWS BETWEEN " + bound_text(f.preceding, "PRECEDING") + " AND " + bound_text(f.following, "FOLLOWING")
+
+fn window_text(spec: WindowCall) -> Str
+    var parts: [Str] = []
+    if list.len(spec.partition_by) > 0
+        parts = list.push(parts, "PARTITION BY " + args_text(spec.partition_by))
+    if list.len(spec.order_by) > 0
+        parts = list.push(parts, "ORDER BY " + order_text(spec.order_by))
+    match spec.frame
+        Some(f) =>
+            parts = list.push(parts, frame_text(f))
+        None    => ()
+    var out = spec.name + "("
+    if list.len(spec.args) > 0
+        out = out + args_text(spec.args)
+    out + ") OVER (" + str.join(parts, " ") + ")"
+
+// The same printer, told whether what it is writing is an operand of
+// something larger.  `show_expr` is the top-level spelling of this.
+fn render_expr(e: Expr, nested: Bool) -> Str
+    match e
+        ExColumn(name)                            =>
+            name
+        ExQualified(table, column)                =>
+            table + "." + column
+        ExLiteral(value)                          =>
+            btcell.show(value)
+        ExAgg(call)                               =>
+            agg_text(call)
+        ExCompare(op, l, r)                       =>
+            bracket(nested, operand(l) + " " + cmp_text(op) + " " + operand(r))
+        ExIsNull(a, negated)                      =>
+            bracket(nested, operand(a) + null_test_text(negated))
+        ExIsDistinct(l, r, negated)               =>
+            bracket(nested, operand(l) + distinct_text(negated) + operand(r))
+        ExBinop(op, l, r)                         =>
+            bracket(nested, operand(l) + " " + binop_text(op) + " " + operand(r))
+        ExLike(a, pattern, escape, negated, glob) =>
+            // The `ESCAPE` goes inside the brackets.  Appended to the
+            // bracketed text it binds to whatever stands beside them —
+            // `(a LIKE 'x%') ESCAPE '!' OR …` — and the printed form
+            // no longer re-parses.
+            var out = operand(a) + like_word(glob, negated) + quote_str(pattern)
+            if escape != ""
+                out = out + " ESCAPE " + quote_str(escape)
+            bracket(nested, out)
+        ExBetween(a, low, high, negated)          =>
+            bracket(nested, operand(a) + between_word(negated) + operand(low) + " AND " + operand(high))
+        ExIn(a, values, negated)                  =>
+            bracket(nested, operand(a) + in_word(negated) + "(" + args_text(values) + ")")
+        ExInSelect(a, inner, negated)             =>
+            bracket(nested, operand(a) + in_word(negated) + "(" + show_select(inner) + ")")
+        ExScalarSelect(inner)                     =>
+            "(" + show_select(inner) + ")"
+        ExExists(inner)                           =>
+            "EXISTS (" + show_select(inner) + ")"
+        ExCase(conditions, results, otherwise)    =>
+            var out = "CASE"
+            var i = 0
+            while i < list.len(conditions) and i < list.len(results)
+                out = out + " WHEN " + show_expr(conditions[i]) + " THEN " + show_expr(results[i])
+                i = i + 1
+            match otherwise
+                Some(x) =>
+                    out = out + " ELSE " + show_expr(x)
+                None    => ()
+            out + " END"
+        ExCoalesce(args)                          =>
+            "COALESCE(" + args_text(args) + ")"
+        ExNullif(l, r)                            =>
+            "NULLIF(" + operand(l) + ", " + operand(r) + ")"
+        ExCall(name, args)                        =>
+            name + "(" + args_text(args) + ")"
+        ExCast(a, ty)                             =>
+            "CAST(" + operand(a) + " AS " + coltype_text(ty) + ")"
+        ExAnd(l, r)                               =>
+            bracket(nested, operand(l) + " AND " + operand(r))
+        ExOr(l, r)                                =>
+            bracket(nested, operand(l) + " OR " + operand(r))
+        ExNot(a)                                  =>
+            bracket(nested, "NOT " + operand(a))
+        ExBitNot(a)                               =>
+            bracket(nested, "~" + operand(a))
+        ExWindow(spec)                            =>
+            window_text(spec)
+
+fn show_item(it: SelItem) -> Str
+    match it
+        SiColumn(name)           => name
+        SiAgg(call)              => agg_text(call)
+        SiExpr(value)            => show_expr(value)
+        SiAliased(item, as_name) => show_item(item) + " AS " + as_name
+
+fn show_items(items: [SelItem]) -> Str
+    var parts: [Str] = list.map(items, it => show_item(it))
+    str.join(parts, ", ")
+
+fn show_selection(sel: Selection) -> Str
+    match sel
+        SelStar           => "*"
+        SelColumns(names) => str.join(names, ", ")
+        SelAgg(call)      => agg_text(call)
+        SelItems(items)   => show_items(items)
+
+// A table name, or the parenthesised body of a derived table.  An
+// empty name is how `SELECT 7` carries no FROM at all.
+fn show_source(src: Source) -> Str
+    match src
+        SrcTable(name)   => name
+        SrcSelect(inner) => "(" + show_select(inner) + ")"
+
+// The constant-true predicate a comma join and a `CROSS JOIN` both
+// lower to, which is not written out.
+fn is_true_literal(e: Expr) -> Bool
+    match e
+        ExLiteral(v) =>
+            match btcell.as_int(v)
+                Some(n) => n == 1
+                None    => false
+        _            =>
+            false
+
+fn join_text(j: Join) -> Str
+    var out = " JOIN "
+    match j.kind
+        JkLeft  =>
+            out = " LEFT JOIN "
+        JkRight =>
+            out = " RIGHT JOIN "
+        JkFull  =>
+            out = " FULL JOIN "
+        _       => ()
+    out = out + show_source(j.source)
+    match j.as_name
+        Some(a) =>
+            out = out + " AS " + a
+        None    => ()
+    if list.len(j.using) > 0
+        out = out + " USING (" + str.join(j.using, ", ") + ")"
+    else if not is_true_literal(j.on)
+        out = out + " ON " + show_expr(j.on)
+    out
+
+fn set_op_text(op: SetOp) -> Str
+    match op
+        SoUnion     => "UNION"
+        SoIntersect => "INTERSECT"
+        SoExcept    => "EXCEPT"
+
+// Everything of a SELECT except its CTEs, its compound arms and its
+// tail.  The arms are printed from this so that the CTE list, which
+// belongs to the whole statement, is written once.
+fn select_core_text(s: Select) -> Str
+    var out = "SELECT "
+    if s.distinct
+        out = out + "DISTINCT "
+    out = out + show_selection(s.selection)
+    let source = show_source(s.from)
+    if source != ""
+        out = out + " FROM " + source
+        match s.as_name
+            Some(a) =>
+                out = out + " AS " + a
+            None    => ()
+        for j in s.joins
+            out = out + join_text(j)
+    match s.where_clause
+        Some(w) =>
+            out = out + " WHERE " + show_expr(w)
+        None    => ()
+    if list.len(s.group_by) > 0
+        out = out + " GROUP BY " + str.join(s.group_by, ", ")
+    match s.having
+        Some(h) =>
+            out = out + " HAVING " + show_expr(h)
+        None    => ()
+    out
+
+fn select_tail_text(s: Select) -> Str
+    var out = ""
+    for arm in s.set_arms
+        out = out + " " + set_op_text(arm.op)
+        if arm.all
+            out = out + " ALL"
+        out = out + " " + select_core_text(arm.select)
+    if list.len(s.order_by) > 0
+        out = out + " ORDER BY " + order_text(s.order_by)
+    match s.limit
+        Some(n) =>
+            out = out + " LIMIT " + str.from_int(n)
+        None    => ()
+    match s.offset
+        Some(n) =>
+            out = out + " OFFSET " + str.from_int(n)
+        None    => ()
+    out
+
+fn cte_prefix(ctes: [Cte]) -> Str
+    if list.len(ctes) == 0
+        return ""
+    var recursive = false
+    for c in ctes
+        if c.recursive
+            recursive = true
+    var out = "WITH "
+    if recursive
+        out = out + "RECURSIVE "
+    var parts: [Str] = []
+    for c in ctes
+        var one = c.name
+        if list.len(c.columns) > 0
+            one = one + " (" + str.join(c.columns, ", ") + ")"
+        parts = list.push(parts, one + " AS (" + show_select(c.body) + ")")
+    out + str.join(parts, ", ") + " "
+
+fn if_exists_text(present: Bool) -> Str
+    if present
+        "IF EXISTS "
+    else
+        ""
+
+fn if_not_exists_text(present: Bool) -> Str
+    if present
+        "IF NOT EXISTS "
+    else
+        ""
+
+fn conflict_text(a: ConflictAction) -> Str
+    match a
+        // cov: skip — the printer spells ABORT as nothing and REPLACE itself, so neither reaches this helper
+        CaAbort    => "ABORT"
+        // cov: skip — the printer spells REPLACE itself
+        CaReplace  => "REPLACE"
+        CaIgnore   => "IGNORE"
+        CaFail     => "FAIL"
+        CaRollback => "ROLLBACK"
+
+fn ref_action_text(a: RefAction) -> Str
+    match a
+        // cov: skip — the printer calls this only for an action that is not the default
+        RaNoAction   => "NO ACTION"
+        RaCascade    => "CASCADE"
+        RaSetNull    => "SET NULL"
+        RaSetDefault => "SET DEFAULT"
+        RaRestrict   => "RESTRICT"
+
+fn assignments_text(sets: [Assignment]) -> Str
+    var parts: [Str] = list.map(sets, a => a.column + " = " + show_expr(a.value))
+    str.join(parts, ", ")
+
+fn coldef_text(c: ColDef) -> Str
+    var out = c.name + " " + coltype_text(c.ty)
+    if c.primary_key
+        out = out + " PRIMARY KEY"
+    if c.not_null and not c.primary_key
+        out = out + " NOT NULL"
+    if c.unique and not c.primary_key
+        out = out + " UNIQUE"
+    if c.auto_increment
+        out = out + " AUTOINCREMENT"
+    match c.default_value
+        Some(v) =>
+            out = out + " DEFAULT " + btcell.show(v)
+        None    => ()
+    match c.check
+        Some(x) =>
+            out = out + " CHECK (" + show_expr(x) + ")"
+        None    => ()
+    out
+
+fn foreign_key_text(fk: ForeignKey) -> Str
+    var out = "FOREIGN KEY (" + str.join(fk.columns, ", ") + ") REFERENCES " + fk.parent_table
+    if list.len(fk.parent_columns) > 0
+        out = out + " (" + str.join(fk.parent_columns, ", ") + ")"
+    if fk.on_delete != RaNoAction
+        out = out + " ON DELETE " + ref_action_text(fk.on_delete)
+    if fk.on_update != RaNoAction
+        out = out + " ON UPDATE " + ref_action_text(fk.on_update)
+    if fk.deferred
+        out = out + " DEFERRABLE INITIALLY DEFERRED"
+    out
+
+// The DESC words of a `CREATE INDEX`, paired with their columns by
+// position because the two lists are parallel.
+fn index_columns_text(columns: [Str], descending: [Bool]) -> Str
+    var parts: [Str] = []
+    for i in 0..list.len(columns)
+        var one = columns[i]
+        if i < list.len(descending) and descending[i]
+            one = one + " DESC"
+        parts = list.push(parts, one)
+    str.join(parts, ", ")
+
+fn timing_text(t: TriggerTiming) -> Str
+    match t
+        TtBefore    => "BEFORE"
+        TtAfter     => "AFTER"
+        TtInsteadOf => "INSTEAD OF"
+
+fn event_text(e: TriggerEvent) -> Str
+    match e
+        TeInsert => "INSERT"
+        TeUpdate => "UPDATE"
+        TeDelete => "DELETE"
+
+fn upsert_text(u: Upsert) -> Str
+    var out = " ON CONFLICT"
+    if list.len(u.target) > 0
+        out = out + " (" + str.join(u.target, ", ") + ")"
+    if list.len(u.set) == 0
+        out = out + " DO NOTHING"
+    else
+        out = out + " DO UPDATE SET " + assignments_text(u.set)
+        match u.where_clause
+            Some(w) =>
+                out = out + " WHERE " + show_expr(w)
+            None    => ()
+    out
+
+fn insert_text(ins: Insert) -> Str
+    var out = "INSERT"
+    if ins.conflict == CaReplace
+        out = "REPLACE"
+    else if ins.conflict != CaAbort
+        out = out + " OR " + conflict_text(ins.conflict)
+    out = out + " INTO " + ins.table
+    if list.len(ins.columns) > 0
+        out = out + " (" + str.join(ins.columns, ", ") + ")"
+    if ins.default_values
+        out = out + " DEFAULT VALUES"
+    else if list.len(ins.rows) > 0
+        var rows: [Str] = []
+        for row in ins.rows
+            var cells: [Str] = list.map(row, e => show_expr(e))
+            rows = list.push(rows, "(" + str.join(cells, ", ") + ")")
+        out = out + " VALUES " + str.join(rows, ", ")
+    else
+        match ins.source
+            Some(sel) =>
+                out = out + " " + show_select(sel)
+            None      => ()
+    match ins.upsert
+        Some(u) =>
+            out = out + upsert_text(u)
+        None    => ()
+    if list.len(ins.returning) > 0
+        out = out + " RETURNING " + show_items(ins.returning)
+    out
 
 // Render a statement back to SQL.
 //
@@ -474,22 +2499,202 @@ pub fn builtins() -> [Str]
 // `CREATE VIEW` stores, what `sqlite_master` would show, and what the
 // parser's own round-trip test compares against.
 pub fn show_stmt(s: Stmt) -> Str
-    todo("sql-engine-nv.sqlast.show_stmt")
+    match s
+        StSelect(select)                                                  =>
+            cte_prefix(select.ctes) + select_core_text(select) + select_tail_text(select)
+        StCreateTable(name, columns, checks, foreign_keys, if_not_exists) =>
+            var parts: [Str] = list.map(columns, c => coldef_text(c))
+            list.append(parts, list.map(checks, ck => "CHECK (" + show_expr(ck) + ")"))
+            list.append(parts, list.map(foreign_keys, fk => foreign_key_text(fk)))
+            "CREATE TABLE " + if_not_exists_text(if_not_exists) + name + " (" + str.join(parts, ", ") + ")"
+        StDropTable(name, if_exists)                                      =>
+            "DROP TABLE " + if_exists_text(if_exists) + name
+        StAlterTable(name, action)                                        =>
+            "ALTER TABLE " + name + " " + alter_text(action)
+        StCreateIndex(name, table, columns, descending, unique)           =>
+            var out = "CREATE "
+            if unique
+                out = out + "UNIQUE "
+            out + "INDEX " + name + " ON " + table + " (" + index_columns_text(columns, descending) + ")"
+        StDropIndex(name, if_exists)                                      =>
+            "DROP INDEX " + if_exists_text(if_exists) + name
+        StCreateView(name, body)                                          =>
+            "CREATE VIEW " + name + " AS " + show_select(body)
+        StDropView(name, if_exists)                                       =>
+            "DROP VIEW " + if_exists_text(if_exists) + name
+        StCreateTrigger(trigger)                                          =>
+            trigger_text(trigger)
+        StDropTrigger(name, if_exists)                                    =>
+            "DROP TRIGGER " + if_exists_text(if_exists) + name
+        StInsert(insert)                                                  =>
+            insert_text(insert)
+        StUpdate(table, sets, where_clause, returning)                    =>
+            var out = "UPDATE " + table + " SET " + assignments_text(sets)
+            match where_clause
+                Some(w) =>
+                    out = out + " WHERE " + show_expr(w)
+                None    => ()
+            if list.len(returning) > 0
+                out = out + " RETURNING " + show_items(returning)
+            out
+        StDelete(table, where_clause, returning)                          =>
+            var out = "DELETE FROM " + table
+            match where_clause
+                Some(w) =>
+                    out = out + " WHERE " + show_expr(w)
+                None    => ()
+            if list.len(returning) > 0
+                out = out + " RETURNING " + show_items(returning)
+            out
+        StBegin                                                           =>
+            "BEGIN"
+        StCommit                                                          =>
+            "COMMIT"
+        StRollback                                                        =>
+            "ROLLBACK"
+        StSavepoint(name)                                                 =>
+            "SAVEPOINT " + name
+        StRelease(name)                                                   =>
+            "RELEASE " + name
+        StRollbackTo(name)                                                =>
+            "ROLLBACK TO " + name
+        StPragma(name, value)                                             =>
+            var out = "PRAGMA " + name
+            if value != ""
+                out = out + " = " + value
+            out
+        StAnalyze(table)                                                  =>
+            var out = "ANALYZE"
+            if table != ""
+                out = out + " " + table
+            out
+        StExplain(inner, analyze)                                         =>
+            var out = "EXPLAIN QUERY PLAN"
+            if analyze
+                out = out + " ANALYZE"
+            out + " " + show_select(inner)
+
+// Render a statement's ALTER action, which is never a statement alone.
+fn alter_text(action: AlterAction) -> Str
+    match action
+        AaAddColumn(column)                =>
+            "ADD COLUMN " + coldef_text(column)
+        AaRenameColumn(old_name, new_name) =>
+            "RENAME COLUMN " + old_name + " TO " + new_name
+        AaDropColumn(name)                 =>
+            "DROP COLUMN " + name
+        AaRenameTable(new_name)            =>
+            "RENAME TO " + new_name
+
+fn trigger_text(t: Trigger) -> Str
+    var out = "CREATE TRIGGER " + t.name + " " + timing_text(t.timing) + " " + event_text(t.event)
+    if list.len(t.update_columns) > 0
+        out = out + " OF " + str.join(t.update_columns, ", ")
+    out = out + " ON " + t.table + " FOR EACH ROW"
+    match t.when_clause
+        Some(w) =>
+            out = out + " WHEN " + show_expr(w)
+        None    => ()
+    out = out + " BEGIN "
+    for body_stmt in t.body
+        out = out + show_stmt(body_stmt) + "; "
+    out + "END"
 
 // Render an expression back to SQL.
 pub fn show_expr(e: Expr) -> Str
-    todo("sql-engine-nv.sqlast.show_expr")
+    render_expr(e, false)
 
 // Render a SELECT back to SQL.
 pub fn show_select(s: Select) -> Str
-    todo("sql-engine-nv.sqlast.show_select")
+    cte_prefix(s.ctes) + select_core_text(s) + select_tail_text(s)
+
+// Walk an expression in the order it is written, appending every
+// column name it reads.  A subquery is a scope of its own, so a name
+// inside one is not the outer query's; a `LIKE` pattern is text rather
+// than a read, so it contributes nothing.
+fn collect_columns(e: Expr, var names: [Str])
+    match e
+        ExColumn(name)                                    =>
+            names = list.push(names, name)
+        ExQualified(table, column)                        =>
+            names = list.push(names, column)
+        ExLiteral(value)                                  =>
+            ()
+        ExAgg(call)                                       =>
+            if call.column != "*" and call.column != ""
+                names = list.push(names, call.column)
+        ExCompare(op, l, r)                               =>
+            collect_columns(l, var names)
+            collect_columns(r, var names)
+        ExIsNull(operand_e, negated)                      =>
+            collect_columns(operand_e, var names)
+        ExIsDistinct(l, r, negated)                       =>
+            collect_columns(l, var names)
+            collect_columns(r, var names)
+        ExBinop(op, l, r)                                 =>
+            collect_columns(l, var names)
+            collect_columns(r, var names)
+        ExLike(operand_e, pattern, escape, negated, glob) =>
+            collect_columns(operand_e, var names)
+        ExBetween(operand_e, low, high, negated)          =>
+            collect_columns(operand_e, var names)
+            collect_columns(low, var names)
+            collect_columns(high, var names)
+        ExIn(operand_e, values, negated)                  =>
+            collect_columns(operand_e, var names)
+            for v in values
+                collect_columns(v, var names)
+        ExInSelect(operand_e, inner, negated)             =>
+            collect_columns(operand_e, var names)
+        ExScalarSelect(inner)                             =>
+            ()
+        ExExists(inner)                                   =>
+            ()
+        ExCase(conditions, results, otherwise)            =>
+            for c in conditions
+                collect_columns(c, var names)
+            for r in results
+                collect_columns(r, var names)
+            match otherwise
+                Some(x) => collect_columns(x, var names)
+                None    => ()
+        ExCoalesce(args)                                  =>
+            for a in args
+                collect_columns(a, var names)
+        ExNullif(l, r)                                    =>
+            collect_columns(l, var names)
+            collect_columns(r, var names)
+        ExCall(name, args)                                =>
+            for a in args
+                collect_columns(a, var names)
+        ExCast(operand_e, ty)                             =>
+            collect_columns(operand_e, var names)
+        ExAnd(l, r)                                       =>
+            collect_columns(l, var names)
+            collect_columns(r, var names)
+        ExOr(l, r)                                        =>
+            collect_columns(l, var names)
+            collect_columns(r, var names)
+        ExNot(operand_e)                                  =>
+            collect_columns(operand_e, var names)
+        ExBitNot(operand_e)                               =>
+            collect_columns(operand_e, var names)
+        ExWindow(spec)                                    =>
+            for a in spec.args
+                collect_columns(a, var names)
+            for p in spec.partition_by
+                collect_columns(p, var names)
+            for t in spec.order_by
+                collect_columns(t.key, var names)
 
 // Every column an expression names, in the order they appear.
 //
 // The planner's predicate pushdown asks this, and so does a caller
 // deciding whether a view survives a schema change.
 pub fn columns_of(e: Expr) -> [Str]
-    todo("sql-engine-nv.sqlast.columns_of")
+    var names: [Str] = []
+    collect_columns(e, var names)
+    names
 
 // Why a statement could not be parsed, planned or run.
 //
@@ -528,4 +2733,29 @@ pub enum SqlError
 // is what lets `prepare` return the enum rather than a string.
 impl Error for SqlError
     fn message(self) -> Str
-        todo("sql-engine-nv.sqlast.SqlError.message")
+        match self
+            SeSyntax(message, offset)        =>
+                "syntax error at byte ${offset}: " + message
+            SeUnsupported(feature, offset)   =>
+                "byte ${offset}: this engine does not accept ${feature}"
+            SeNoSuchTable(name)              =>
+                "no such table: " + name
+            SeNoSuchColumn(table, column)    =>
+                var out = "no such column: "
+                if table != ""
+                    out = out + table + "."
+                out + column
+            SeAmbiguousColumn(column)        =>
+                "ambiguous column name: " + column
+            SeArity(expected, got)           =>
+                "expected ${expected} values but got ${got}"
+            SeConstraint(constraint, detail) =>
+                "the ${constraint} constraint rejected the row: " + detail
+            SeType(detail)                   =>
+                "type mismatch: " + detail
+            SeDivideByZero                   =>
+                "division by zero"
+            SeBadPage(page_id, detail)       =>
+                "page ${page_id} did not decode: " + detail
+            SeProtocol(detail)               =>
+                "the host broke the step protocol: " + detail

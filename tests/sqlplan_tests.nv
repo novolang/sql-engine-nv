@@ -1,8 +1,5 @@
 // sqlplan_tests.nv — the operator tree, the rewrites, and the gate
 // that is not there.
-//
-// EVERY TEST HERE FAILS TODAY: sql-engine-nv is published as its
-// interface and every body is `todo()`.
 
 use std.test
 use std.list

@@ -1,15 +1,12 @@
 [package]
 name        = "sql-engine-nv"
-version     = "0.0.6"
+version     = "0.1.0"
 description = "SQL in, rows out, and not one byte read: a lexer, a recursive-descent parser over SQLite's dialect, a rule-and-cost plan IR, and an executor that reaches its tables through page requests the host answers."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+# `experimental` because no program outside this repository has used the
+# package yet.
+stability   = "experimental"
 
 # `core`: the engine is a state machine over text and page bytes.  It
 # asks for pages and never opens anything — `pager-nv` is the half
@@ -21,7 +18,7 @@ tags        = ["sql", "sqlite", "parser", "planner", "executor", "sans-io", "dat
 repository  = "https://github.com/novolang/sql-engine-nv"
 bugs        = "https://github.com/novolang/sql-engine-nv/issues"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

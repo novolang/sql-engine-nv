@@ -1,0 +1,103 @@
+use std.list
+use std.str
+use std.test
+use std.time
+use btcell
+use sqlast
+use sqlengine
+
+// Statements and patterns built to be expensive: nesting far deeper than
+// any query is written, and a LIKE pattern whose backtracking is
+// exponential.  Each must end in an answer or a typed refusal, in bounded
+// time and without exhausting the stack.
+
+fn repeat(s: Str, n: Int) -> Str
+    var parts: [Str] = []
+    var i = 0
+    while i < n
+        parts = list.push(parts, s)
+        i = i + 1
+    str.join(parts, "")
+
+fn like(text: Str, pattern: Str, glob: Bool) -> Result<btcell.Cell, SqlError>
+    let e = ExLike(operand: ExLiteral(value: CStr(s: text)), pattern: pattern,
+                   escape: "", negated: false, glob: glob)
+    sqlengine.evaluate(e, [], [])
+
+fn is_true(r: Result<btcell.Cell, SqlError>) -> Bool
+    match r
+        Ok(c)  => btcell.as_int(c) == Some(1)
+        Err(_) => false
+
+// Whether parsing refused the statement with at least one error.
+fn refused(sql: Str) -> Bool
+    list.len(sqlast.parse(sql).errors) > 0
+
+// ── LIKE and GLOB ───────────────────────────────────────────────────
+
+@test
+fn test_a_pattern_of_many_wildcards_over_a_text_that_cannot_match_ends_quickly() [io, time]
+    let text = repeat("a", 30)
+    let pattern = repeat("%a", 10) + "%b"
+    let started = time.now()
+    let r = like(text, pattern, false)
+    test.assert(time.now() - started < 1.0)
+    test.assert(not is_true(r))
+
+@test
+fn test_a_glob_of_many_stars_over_a_text_that_cannot_match_ends_quickly() [io, time]
+    let started = time.now()
+    let r = like(repeat("a", 30), repeat("*a", 10) + "*b", true)
+    test.assert(time.now() - started < 1.0)
+    test.assert(not is_true(r))
+
+@test
+fn test_a_long_literal_pattern_is_matched_without_a_stack_frame_per_byte() [io]
+    let text = repeat("a", 49000)
+    test.assert(is_true(like(text, text, false)))
+
+@test
+fn test_a_pattern_past_the_limit_is_a_typed_refusal() [io]
+    match like("a", repeat("a", 50001), false)
+        Err(SeUnsupported(_, _)) => test.assert(true)
+        _                        => test.fail("a pattern past the limit was evaluated")
+
+@test
+fn test_the_wildcards_still_mean_what_they_meant() [io]
+    test.assert(is_true(like("abc", "a%c", false)))
+    test.assert(is_true(like("abc", "_b_", false)))
+    test.assert(is_true(like("ABC", "abc", false)))
+    test.assert(not is_true(like("ABC", "abc", true)))
+    test.assert(is_true(like("abc", "a*", true)))
+    test.assert(is_true(like("abc", "%%%", false)))
+    test.assert(is_true(like("", "%", false)))
+    test.assert(not is_true(like("abc", "ab", false)))
+    test.assert(not is_true(like("ab", "abc", false)))
+
+// ── nesting ─────────────────────────────────────────────────────────
+
+@test
+fn test_parentheses_nested_far_past_the_limit_are_a_syntax_error() [io]
+    test.assert(refused("SELECT " + repeat("(", 100000) + "1" + repeat(")", 100000)))
+
+@test
+fn test_a_chain_of_nots_far_past_the_limit_is_a_syntax_error() [io]
+    test.assert(refused("SELECT " + repeat("NOT ", 100000) + "1"))
+
+@test
+fn test_a_chain_of_unary_minus_far_past_the_limit_is_a_syntax_error() [io]
+    test.assert(refused("SELECT " + repeat("- ", 100000) + "1"))
+
+@test
+fn test_nested_subqueries_far_past_the_limit_are_a_syntax_error() [io]
+    test.assert(refused("SELECT " + repeat("(SELECT ", 100000) + "1" + repeat(")", 100000)))
+
+@test
+fn test_nesting_within_the_limit_still_parses() [io]
+    test.assert(not refused("SELECT " + repeat("(", 200) + "1" + repeat(")", 200)))
+    test.assert(not refused("SELECT " + repeat("NOT ", 200) + "1"))
+
+@test
+fn test_the_limit_is_a_thousand_levels() [io]
+    test.assert(not refused("SELECT " + repeat("(", 990) + "1" + repeat(")", 990)))
+    test.assert(refused("SELECT " + repeat("(", 1001) + "1" + repeat(")", 1001)))

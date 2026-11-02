@@ -1,16 +1,11 @@
 // sqlast_tests.nv — the grammar, and the two places this AST is not
 // novodb's.
-//
-// EVERY TEST HERE FAILS TODAY: sql-engine-nv is published as its
-// interface and every body is `todo()`.  What the file is for is the
-// half an interface can be reviewed on — that a caller can write this
-// against the signatures, and that the shapes meet where two
-// functions do.
 
 use std.test
 use std.list
 use std.str
 use sqlast
+use sqltok
 
 @test
 fn test_a_select_parses_to_a_select_statement() [io]

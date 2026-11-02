@@ -43,6 +43,2761 @@ use sqltok
 use sqlast
 use sqlplan
 
+// A cell as a condition: a number is false at zero, and a string by
+// the number it spells, which is what SQLite's WHERE does.
+fn truthy(c: btcell.Cell) -> Bool
+    match c
+        CNull        => false
+        CInt(n)      => n != 0
+        CFloat(f)    => f != 0.0
+        CStr(s)      =>
+            match str.to_float(s)
+                Some(f) => f != 0.0
+                None    => false
+        CBlob(bytes) => false
+
+// The bytes a text is made of.
+fn str_bytes(s: Str) -> [Int]
+    var out: [Int] = []
+    var i = 0
+    while i < str.len(s)
+        out = list.push(out, str.byte_at_or(s, i, 0))
+        i = i + 1
+    out
+
+// A blob's bytes as text, one character per byte.
+fn bytes_to_text(bytes: [Int]) -> Str
+    let sb = str.builder_new()
+    for b in bytes
+        str.builder_append_char(sb, b)
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// A cell as the text `||` and LIKE read it as.
+fn text_of(c: btcell.Cell) -> Str
+    match c
+        CStr(s)      => s
+        CInt(n)      => str.from_int(n)
+        CFloat(f)    => str.from_float(f)
+        CBlob(bytes) => bytes_to_text(bytes)
+        CNull        => ""
+
+// True for the two storage classes that answer as numbers.
+fn is_number(c: btcell.Cell) -> Bool
+    btcell.tag(c) == 1 or btcell.tag(c) == 2
+
+// The float a numeric cell holds; text is not read here, because a
+// comparison of text with a number compares storage classes.
+fn number_of(c: btcell.Cell) -> ?Float
+    match c
+        CInt(n)   => Some(n as Float)
+        CFloat(f) => Some(f)
+        // cov: skip — cell_order asks number_of only after is_number holds for both cells
+        _         => None
+
+// The value an operand brings to arithmetic and to the numeric
+// builtins, where SQLite does read text that spells a number.
+fn numeric_of(c: btcell.Cell) -> ?Float
+    match c
+        CInt(n)   => Some(n as Float)
+        CFloat(f) => Some(f)
+        CStr(s)   =>
+            match str.to_float(str.trim(s))
+                Some(f) => Some(f)
+                None    =>
+                    match str.to_int(str.trim(s))
+                        // cov: skip — str.to_float reads every spelling str.to_int does
+                        Some(n) => Some(n as Float)
+                        None    => None
+        _         => None
+
+// Two blobs in byte order, shorter first when one is a prefix.
+fn blob_order(xs: [Int], ys: [Int]) -> Int
+    var out = 0
+    var decided = false
+    var i = 0
+    while i < list.len(xs) and i < list.len(ys) and not decided
+        if xs[i] != ys[i]
+            out = cmp_ints(xs[i], ys[i])
+            decided = true
+        i = i + 1
+    if decided
+        out
+    else
+        cmp_ints(list.len(xs), list.len(ys))
+
+// Two integers, as -1, 0 or 1.
+fn cmp_ints(x: Int, y: Int) -> Int
+    if x < y
+        0 - 1
+    else if x > y
+        1
+    else
+        0
+
+// Two floats, as -1, 0 or 1.
+fn cmp_floats(x: Float, y: Float) -> Int
+    if x < y
+        0 - 1
+    else if x > y
+        1
+    else
+        0
+
+// Two texts in byte order, as -1, 0 or 1.
+fn cmp_strs(x: Str, y: Str) -> Int
+    if x < y
+        0 - 1
+    else if x > y
+        1
+    else
+        0
+
+// SQLite's order between two cells: numbers by value, then by storage
+// class, then by value within the class.  This is `compare`'s body.
+fn cell_order(a: btcell.Cell, b: btcell.Cell) -> Int
+    if is_number(a) and is_number(b)
+        cmp_floats(number_of(a) ?? 0.0, number_of(b) ?? 0.0)
+    else
+        let ta = btcell.tag(a)
+        let tb = btcell.tag(b)
+        // Both numbers were ordered by value above, so an equal tag
+        // here is text or a blob and never the numeric classes: that is
+        // why there is no arm for them.
+        match ta
+            _ if ta != tb => cmp_ints(ta, tb)
+            3             => cmp_strs(text_of(a), text_of(b))
+            4             => blob_order(btcell.as_blob(a) ?? [], btcell.as_blob(b) ?? [])
+            _             => 0
+
+// A constant expression's value, or NULL when the folder declines it.
+// The row path and the compile-time path share this so that a literal
+// and a column cannot disagree.
+fn fold_cell(e: sqlast.Expr) -> btcell.Cell
+    sqlplan.const_value(e) ?? btcell.null_cell()
+
+// A cell folded over two literals, which is how the row path reuses
+// the folder's arithmetic, comparison and logic.
+fn fold_two(e: sqlast.Expr) -> btcell.Cell
+    fold_cell(e)
+
+// True when a cell is a number equal to zero, in any class.
+fn zero_like(c: btcell.Cell) -> Bool
+    match numeric_of(c)
+        Some(f) => f == 0.0
+        None    => false
+
+// An operand that is not a number where one is needed counts as zero,
+// which is what SQLite does to it at the row level.
+fn as_number(c: btcell.Cell) -> btcell.Cell
+    match c
+        CInt(n)   => c
+        CFloat(f) => c
+        CStr(s)   =>
+            match str.to_int(str.trim(s))
+                Some(n) => btcell.of_int(n)
+                None    =>
+                    match str.to_float(str.trim(s))
+                        Some(f) => btcell.of_float(f)
+                        None    => btcell.of_int(0)
+        _         => btcell.of_int(0)
+
+// A row-level binary operation.  NULL propagates, a division by zero
+// is an error rather than a trap, and anything else goes through the
+// folder so that a constant and a column agree.
+fn runtime_binop(op: BinOp, a: btcell.Cell, b: btcell.Cell) -> Result<btcell.Cell, sqlast.SqlError>
+    if btcell.is_null(a) or btcell.is_null(b)
+        return Ok(btcell.null_cell())
+    if divide_zero(op, b)
+        return Err(SeDivideByZero)
+    let direct = sqlplan.const_value(ExBinop(op: op, lhs: ExLiteral(value: a), rhs: ExLiteral(value: b)))
+    match direct
+        Some(v) => Ok(v)
+        None    =>
+            let x = as_number(a)
+            let y = as_number(b)
+            let coerced = sqlplan.const_value(ExBinop(op: op, lhs: ExLiteral(value: x), rhs: ExLiteral(value: y)))
+            match coerced
+                Some(v) => Ok(v)
+                None    => Err(SeUnsupported(feature: "this operator on these operands", offset: 0))
+
+// True when this operator divides by a zero, which is the one refusal
+// the folder cannot report itself.
+fn divide_zero(op: BinOp, b: btcell.Cell) -> Bool
+    (op == BopDiv or op == BopMod) and zero_like(b)
+
+// The index of a name in a row's column list, or `None`.
+fn column_index(columns: [Str], name: Str) -> ?Int
+    var i = 0
+    for c in columns
+        if c == name
+            return Some(i)
+        i = i + 1
+    None
+
+// Two operands evaluated, or the first error.  The pair is evaluated
+// left to right, which is the order SQLite reports a failure in.
+fn eval_both(l: sqlast.Expr, r: sqlast.Expr, columns: [Str],
+             row: [btcell.Cell]) -> Result<(btcell.Cell, btcell.Cell), sqlast.SqlError>
+    let a = eval_expr(l, columns, row)!
+    let b = eval_expr(r, columns, row)!
+    Ok((a, b))
+
+// Every expression in a list, or the first error.
+fn eval_all(es: [sqlast.Expr], columns: [Str],
+            row: [btcell.Cell]) -> Result<[btcell.Cell], sqlast.SqlError>
+    var out: [btcell.Cell] = []
+    for e in es
+        let v = eval_expr(e, columns, row)!
+        out = list.push(out, v)
+    Ok(out)
+
+// One expression over one row.
+fn eval_expr(e: sqlast.Expr, columns: [Str],
+             row: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    match e
+        ExColumn(name)                                    => eval_column(name, "", columns, row)
+        ExQualified(table, column)                        => eval_column(column, table, columns, row)
+        ExLiteral(value)                                  => Ok(value)
+        ExAgg(call)                                       => Err(SeUnsupported(feature: "an aggregate outside a grouped query", offset: 0))
+        ExWindow(spec)                                    => Err(SeUnsupported(feature: "a window function outside a windowed query", offset: 0))
+        ExScalarSelect(inner)                             => Err(SeUnsupported(feature: "a scalar subquery in a single-row expression", offset: 0))
+        ExExists(inner)                                   => Err(SeUnsupported(feature: "EXISTS in a single-row expression", offset: 0))
+        ExInSelect(operand_e, inner, negated)             => Err(SeUnsupported(feature: "a subquery in IN", offset: 0))
+        ExCompare(op, l, r)                               =>
+            let (a, b) = eval_both(l, r, columns, row)!
+            Ok(fold_two(ExCompare(op: op, lhs: ExLiteral(value: a), rhs: ExLiteral(value: b))))
+        ExBinop(op, l, r)                                 =>
+            let (a, b) = eval_both(l, r, columns, row)!
+            runtime_binop(op, a, b)
+        ExAnd(l, r)                                       =>
+            let (a, b) = eval_both(l, r, columns, row)!
+            Ok(fold_two(ExAnd(lhs: ExLiteral(value: a), rhs: ExLiteral(value: b))))
+        ExOr(l, r)                                        =>
+            let (a, b) = eval_both(l, r, columns, row)!
+            Ok(fold_two(ExOr(lhs: ExLiteral(value: a), rhs: ExLiteral(value: b))))
+        ExNot(operand_e)                                  =>
+            let a = eval_expr(operand_e, columns, row)!
+            Ok(fold_two(ExNot(operand: ExLiteral(value: a))))
+        ExBitNot(operand_e)                               =>
+            let a = eval_expr(operand_e, columns, row)!
+            Ok(fold_two(ExBitNot(operand: ExLiteral(value: a))))
+        ExIsNull(operand_e, negated)                      =>
+            let a = eval_expr(operand_e, columns, row)!
+            Ok(fold_two(ExIsNull(operand: ExLiteral(value: a), negated: negated)))
+        ExIsDistinct(l, r, negated)                       =>
+            let (a, b) = eval_both(l, r, columns, row)!
+            Ok(fold_two(ExIsDistinct(lhs: ExLiteral(value: a), rhs: ExLiteral(value: b),
+                                     negated: negated)))
+        ExBetween(operand_e, low, high, negated)          =>
+            let x0 = eval_expr(operand_e, columns, row)!
+            let (lo, hi) = eval_both(low, high, columns, row)!
+            Ok(fold_two(ExBetween(operand: ExLiteral(value: x0),
+                                  low: ExLiteral(value: lo),
+                                  high: ExLiteral(value: hi),
+                                  negated: negated)))
+        ExIn(operand_e, values, negated)                  =>
+            let x0 = eval_expr(operand_e, columns, row)!
+            let vs = eval_all(values, columns, row)!
+            var lits: [sqlast.Expr] = list.map(vs, v => ExLiteral(value: v))
+            Ok(fold_two(ExIn(operand: ExLiteral(value: x0), values: lits,
+                             negated: negated)))
+        ExCoalesce(args)                                  =>
+            let vs = eval_all(args, columns, row)!
+            var picked = btcell.null_cell()
+            var found = false
+            for v in vs
+                if not found and not btcell.is_null(v)
+                    picked = v
+                    found = true
+            Ok(picked)
+        ExNullif(l, r)                                    =>
+            let (a, b) = eval_both(l, r, columns, row)!
+            Ok(fold_two(ExNullif(lhs: ExLiteral(value: a), rhs: ExLiteral(value: b))))
+        ExCase(conditions, results, otherwise)            =>
+            eval_case(conditions, results, otherwise, columns, row)
+        ExLike(operand_e, pattern, escape, negated, glob) =>
+            let v = eval_expr(operand_e, columns, row)!
+            eval_like(v, pattern, escape, negated, glob)
+        ExCast(operand_e, ty)                             =>
+            let v = eval_expr(operand_e, columns, row)!
+            Ok(cast_cell(v, ty))
+        ExCall(name, args)                                =>
+            let vs = eval_all(args, columns, row)!
+            eval_call(name, vs)
+
+// One column of the row, by bare name or qualified.  A name the row
+// does not carry is an error rather than a NULL, because a caller that
+// asked for a column wants to know it is not there.
+fn eval_column(name: Str, table: Str, columns: [Str],
+               row: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if table != ""
+        let qual = table + "." + name
+        match column_index(columns, qual)
+            Some(i) if i < list.len(row) =>
+                return Ok(row[i])
+            _                            => ()
+    match column_index(columns, name)
+        Some(j) if j < list.len(row) => Ok(row[j])
+        _                            => Err(SeNoSuchColumn(table: table, column: name))
+
+// A CASE: the first condition that is true picks its result, and an
+// unknown condition does not.  Without an ELSE the answer is NULL.
+fn eval_case(conditions: [sqlast.Expr], results: [sqlast.Expr], otherwise: ?sqlast.Expr,
+             columns: [Str], row: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    var decided = false
+    var out = btcell.null_cell()
+    var i = 0
+    while i < list.len(conditions) and i < list.len(results) and not decided
+        let v = eval_expr(conditions[i], columns, row)!
+        if truthy(v)
+            out = eval_expr(results[i], columns, row)!
+            decided = true
+        i = i + 1
+    if decided
+        Ok(out)
+    else
+        match otherwise
+            Some(fallback) => eval_expr(fallback, columns, row)
+            None           => Ok(btcell.null_cell())
+
+// ASCII case folding, which is what LIKE does and GLOB does not.
+fn fold_byte(b: Int, fold: Bool) -> Int
+    if fold and b >= 'A' and b <= 'Z'
+        b + 32
+    else
+        b
+
+// The bytes of the escape character, or -1 when the pattern has none.
+fn escape_byte(escape: Str) -> Int
+    if str.len(escape) == 0
+        0 - 1
+    else
+        str.byte_at_or(escape, 0, 0)
+
+// The longest LIKE or GLOB pattern evaluated, in bytes.  SQLite's own
+// limit; a longer pattern is refused rather than matched.
+const SQL_MAX_PATTERN_BYTES = 50000
+
+// One pattern element: the byte it stands for, where the next element
+// starts, and whether an escape quoted it.
+struct PatElem
+    lit: Int
+    next: Int
+    quoted: Bool
+
+fn pattern_elem(pat: Str, pi: Int, esc: Int) -> PatElem
+    let pc = str.byte_at_or(pat, pi, 0)
+    if esc >= 0 and pc == esc and pi + 1 < str.len(pat)
+        PatElem { lit: str.byte_at_or(pat, pi + 1, 0), next: pi + 2, quoted: true }
+    else
+        PatElem { lit: pc, next: pi + 1, quoted: false }
+
+// Whether the pattern matches the whole text.  `single` is the
+// one-character wildcard and `many` the any-run wildcard.
+//
+// Two cursors and the place to resume after the last `many`, so a
+// failed attempt moves the resume point on by one byte instead of
+// recursing: the cost is the pattern length times the text length at
+// worst, and the stack does not grow with either.
+fn match_like(text: Str, pat: Str, single: Int, many: Int, fold: Bool, esc: Int) -> Bool
+    let tl = str.len(text)
+    let pl = str.len(pat)
+    var ti = 0
+    var pi = 0
+    var resume_pi = -1
+    var resume_ti = 0
+    while ti < tl
+        var stepped = false
+        if pi < pl
+            let el = pattern_elem(pat, pi, esc)
+            if not el.quoted and el.lit == many
+                resume_pi = el.next
+                resume_ti = ti
+                pi = el.next
+                stepped = true
+            elif not el.quoted and el.lit == single
+                    or fold_byte(str.byte_at_or(text, ti, 0), fold) == fold_byte(el.lit, fold)
+                ti = ti + 1
+                pi = el.next
+                stepped = true
+        if not stepped
+            if resume_pi < 0
+                return false
+            resume_ti = resume_ti + 1
+            ti = resume_ti
+            pi = resume_pi
+    while pi < pl
+        let el = pattern_elem(pat, pi, esc)
+        if el.quoted or el.lit != many
+            return false
+        pi = el.next
+    true
+
+// `LIKE` and `GLOB`.  `%` and `_` for LIKE, `*` and `?` for GLOB, and
+// a NULL operand answers NULL rather than a comparison.  A pattern
+// longer than `SQL_MAX_PATTERN_BYTES` is `SeUnsupported`.
+fn eval_like(v: btcell.Cell, pattern: Str, escape: Str, negated: Bool,
+             glob: Bool) -> Result<btcell.Cell, sqlast.SqlError>
+    if btcell.is_null(v)
+        return Ok(btcell.null_cell())
+    if str.len(pattern) > SQL_MAX_PATTERN_BYTES
+        return Err(SeUnsupported(feature: "a LIKE or GLOB pattern longer than ${SQL_MAX_PATTERN_BYTES} bytes",
+                                 offset: 0))
+    let text = text_of(v)
+    var hit = false
+    if glob
+        hit = match_like(text, pattern, '?', '*', false, 0 - 1)
+    else
+        hit = match_like(text, pattern, '_', '%', true, escape_byte(escape))
+    if negated
+        hit = not hit
+    if hit
+        Ok(btcell.of_int(1))
+    else
+        Ok(btcell.of_int(0))
+
+// `CAST`.  A NULL stays NULL, a value the target class cannot hold is
+// the class's zero, and BLOB reinterprets the value as its bytes.
+fn cast_cell(c: btcell.Cell, ty: ColType) -> btcell.Cell
+    if btcell.is_null(c)
+        return btcell.null_cell()
+    match ty
+        CtInteger => btcell.of_int(int_of_cell(c) ?? 0)
+        CtReal    => btcell.of_float(numeric_of(c) ?? 0.0)
+        CtText    => btcell.of_str(text_of(c))
+        CtBlob    =>
+            match c
+                CBlob(bytes) => c
+                _            => btcell.of_blob(str_bytes(text_of(c)))
+        CtNumeric =>
+            match c
+                CInt(n)   => c
+                CFloat(f) => c
+                CStr(s)   =>
+                    match str.to_int(s)
+                        Some(n) => btcell.of_int(n)
+                        None    =>
+                            match str.to_float(s)
+                                Some(f) => btcell.of_float(f)
+                                None    => c
+                _         => c
+
+// A cell as an integer where SQLite would read one: a float truncates
+// toward zero and text is read through its number.
+fn int_of_cell(c: btcell.Cell) -> ?Int
+    match c
+        CInt(n)   => Some(n)
+        CFloat(f) => Some(float_to_int(f))
+        CStr(s)   =>
+            match str.to_int(str.trim(s))
+                Some(n) => Some(n)
+                None    =>
+                    match str.to_float(str.trim(s))
+                        Some(f) => Some(float_to_int(f))
+                        None    => None
+        _         => None
+
+// The string read as a number where it is one, which is what NUMERIC
+// affinity does with text.  A string that is not a number is left
+// alone, as SQLite leaves it.
+fn number_from_text(c: btcell.Cell) -> btcell.Cell
+    match c
+        CStr(s) =>
+            let t = str.trim(s)
+            match str.to_int(t)
+                Some(n) => btcell.of_int(n)
+                None    =>
+                    match str.to_float(t)
+                        Some(f) => btcell.of_float(f)
+                        None    => c
+        _       => c
+
+// TEXT affinity: a number becomes the text it spells, and a blob or a
+// string is already what the column stores.
+fn text_affinity(c: btcell.Cell) -> btcell.Cell
+    match c
+        CInt(_)   => btcell.of_str(text_of(c))
+        CFloat(_) => btcell.of_str(text_of(c))
+        _         => c
+
+// REAL affinity: NUMERIC's rule, then a whole number becomes a real.
+fn real_affinity(c: btcell.Cell) -> btcell.Cell
+    let read = number_from_text(c)
+    match read
+        CInt(_) => btcell.of_float(numeric_of(read) ?? 0.0)
+        _       => read
+
+// INTEGER affinity: NUMERIC's rule, then a real with no fraction
+// becomes an integer, which is what SQLite stores.
+fn integer_affinity(c: btcell.Cell) -> btcell.Cell
+    let read = number_from_text(c)
+    match read
+        CFloat(f) =>
+            if math.floor(f) == f
+                btcell.of_int(float_to_int(f))
+            else
+                read
+        _         => read
+
+// A float as an integer, truncating toward zero.  The fixed-width
+// conversion is what keeps a value outside the integer range from
+// trapping here.
+fn float_to_int(f: Float) -> Int
+    math.checked_to_int(f) ?? 0
+
+// The scalar functions this engine runs.  A name outside the roster is
+// refused rather than answered with NULL, because a caller that typed
+// a function wants to know it is not there.
+fn eval_call(name: Str, args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    let upper = str.upper(name)
+    match upper
+        "ABS"      => unary_num(args, "ABS", abs_cell)
+        "CEIL"     => unary_num(args, "CEIL", ceil_cell)
+        "FLOOR"    => unary_num(args, "FLOOR", floor_cell)
+        "SQRT"     => unary_num(args, "SQRT", sqrt_cell)
+        "EXP"      => unary_num(args, "EXP", exp_cell)
+        "SIGN"     => unary_num(args, "SIGN", sign_cell)
+        "ROUND"    => unary_num(args, "ROUND", round_cell)
+        "LOG"      => unary_num(args, "LOG", log_cell)
+        "LOWER"    => unary_text(args, "LOWER", str.lower)
+        "UPPER"    => unary_text(args, "UPPER", str.upper)
+        "LENGTH"   => length_call(args)
+        "TYPEOF"   => typeof_call(args)
+        "HEX"      => hex_call(args)
+        "UNICODE"  => unicode_call(args)
+        "CHAR"     => char_call(args)
+        "TRIM"     => trim_call(args, "TRIM", true, true)
+        "LTRIM"    => trim_call(args, "LTRIM", true, false)
+        "RTRIM"    => trim_call(args, "RTRIM", false, true)
+        "SUBSTR"   => substr_call(args)
+        "INSTR"    => instr_call(args)
+        "REPLACE"  => replace_call(args)
+        "MOD"      => mod_call(args)
+        "POW"      => pow_call(args)
+        "IFNULL"   => ifnull_call(args)
+        "COALESCE" => coalesce_call(args)
+        "NULLIF"   => nullif_call(args)
+        "IIF"      => iif_call(args)
+        "MAX"      => extremum_call(args, false)
+        "MIN"      => extremum_call(args, true)
+        "TOTAL"    => total_call(args)
+        _          => Err(SeUnsupported(feature: "the function " + upper, offset: 0))
+
+// A one-argument numeric function over a NULL-tolerant cell.
+fn unary_num(args: [btcell.Cell], name: Str,
+             f: fn(btcell.Cell) -> btcell.Cell) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 1
+        Err(SeUnsupported(feature: name + " with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    else if btcell.is_null(args[0])
+        Ok(btcell.null_cell())
+    else
+        Ok(f(args[0]))
+
+// A one-argument text function.
+fn unary_text(args: [btcell.Cell], name: Str,
+              f: fn(Str) -> Str) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 1
+        Err(SeUnsupported(feature: name + " with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    else
+        Ok(btcell.of_str(f(text_of(args[0]))))
+
+// The number a cell holds for a numeric builtin.
+fn num_arg(c: btcell.Cell) -> Float
+    numeric_of(c) ?? 0.0
+
+fn abs_cell(c: btcell.Cell) -> btcell.Cell
+    match c
+        CInt(n) =>
+            if n < 0
+                btcell.of_int(0 - n)
+            else
+                c
+        _       => btcell.of_float(abs_float(num_arg(c)))
+
+fn abs_float(f: Float) -> Float
+    if f < 0.0
+        0.0 - f
+    else
+        f
+
+fn ceil_cell(c: btcell.Cell) -> btcell.Cell
+    btcell.of_float(math.ceil(num_arg(c)))
+
+fn floor_cell(c: btcell.Cell) -> btcell.Cell
+    btcell.of_float(math.floor(num_arg(c)))
+
+fn sqrt_cell(c: btcell.Cell) -> btcell.Cell
+    btcell.of_float(math.sqrt(num_arg(c)))
+
+fn exp_cell(c: btcell.Cell) -> btcell.Cell
+    btcell.of_float(math.exp(num_arg(c)))
+
+fn log_cell(c: btcell.Cell) -> btcell.Cell
+    btcell.of_float(math.log(num_arg(c)))
+
+fn sign_cell(c: btcell.Cell) -> btcell.Cell
+    let f = num_arg(c)
+    if f < 0.0
+        btcell.of_int(0 - 1)
+    else if f > 0.0
+        btcell.of_int(1)
+    else
+        btcell.of_int(0)
+
+fn round_cell(c: btcell.Cell) -> btcell.Cell
+    btcell.of_float(math.round(num_arg(c)))
+
+fn length_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 1
+        return Err(SeUnsupported(feature: "LENGTH with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    if btcell.is_null(args[0])
+        return Ok(btcell.null_cell())
+    match args[0]
+        CBlob(bytes) => Ok(btcell.of_int(list.len(bytes)))
+        _            => Ok(btcell.of_int(str.len(text_of(args[0]))))
+
+fn typeof_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 1
+        return Err(SeUnsupported(feature: "TYPEOF with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    match args[0]
+        CNull        => Ok(btcell.of_str("null"))
+        CInt(n)      => Ok(btcell.of_str("integer"))
+        CFloat(f)    => Ok(btcell.of_str("real"))
+        CStr(s)      => Ok(btcell.of_str("text"))
+        CBlob(bytes) => Ok(btcell.of_str("blob"))
+
+fn hex_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 1
+        return Err(SeUnsupported(feature: "HEX with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    let raw = match args[0]
+        CBlob(b) => b
+        _        => str_bytes(text_of(args[0]))
+    Ok(btcell.of_str(upper_hex(raw)))
+
+// A byte run as upper-case hex digits, which is HEX's rendering.
+fn upper_hex(bytes: [Int]) -> Str
+    let digits = "0123456789ABCDEF"
+    let sb = str.builder_new()
+    for b in bytes
+        str.builder_append_char(sb, str.byte_at_or(digits, (b >>> 4) & 15, 0))
+        str.builder_append_char(sb, str.byte_at_or(digits, b & 15, 0))
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+fn unicode_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 1
+        return Err(SeUnsupported(feature: "UNICODE with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    if btcell.is_null(args[0])
+        return Ok(btcell.null_cell())
+    let text = text_of(args[0])
+    if str.len(text) == 0
+        Ok(btcell.null_cell())
+    else
+        Ok(btcell.of_int(str.byte_at_or(text, 0, 0)))
+
+fn char_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    let sb = str.builder_new()
+    for a in args
+        str.builder_append_char(sb, int_of_cell(a) ?? 0)
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    Ok(btcell.of_str(out))
+
+fn trim_call(args: [btcell.Cell], name: Str, left: Bool,
+             right: Bool) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) < 1 or list.len(args) > 2
+        return Err(SeUnsupported(feature: name + " with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    if btcell.is_null(args[0])
+        return Ok(btcell.null_cell())
+    var cut = " "
+    if list.len(args) == 2
+        if btcell.is_null(args[1])
+            return Ok(btcell.null_cell())
+        cut = text_of(args[1])
+    Ok(btcell.of_str(trim_text(text_of(args[0]), cut, left, right)))
+
+// Take characters off one or both ends of `s` while they appear in
+// `cut`.  An empty cut takes nothing.
+fn trim_text(s: Str, cut: Str, left: Bool, right: Bool) -> Str
+    var from = 0
+    var to = str.len(s)
+    if str.len(cut) > 0
+        while left and from < to and str.contains(cut, str.slice(s, from, from + 1))
+            from = from + 1
+        while right and to > from and str.contains(cut, str.slice(s, to - 1, to))
+            to = to - 1
+    str.slice(s, from, to)
+
+fn substr_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) < 2 or list.len(args) > 3
+        return Err(SeUnsupported(feature: "SUBSTR with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    if btcell.is_null(args[0]) or btcell.is_null(args[1])
+        return Ok(btcell.null_cell())
+    let text = text_of(args[0])
+    let start = int_of_cell(args[1]) ?? 0
+    var count = str.len(text)
+    if list.len(args) == 3
+        count = int_of_cell(args[2]) ?? 0
+    Ok(btcell.of_str(substr_text(text, start, count)))
+
+// SUBSTR's one-based indexing, where a negative start counts from the
+// end and a negative count leaves the tail off.
+fn substr_text(s: Str, start: Int, count: Int) -> Str
+    let n = str.len(s)
+    var from = start
+    if from < 0
+        from = n + from + 1
+    if from < 1
+        from = 1
+    var take = count
+    if take < 0
+        take = n - from + 1 + take
+    if take < 0
+        take = 0
+    let lo = from - 1
+    var hi = lo + take
+    if hi > n
+        hi = n
+    if lo >= n
+        hi = n
+        return str.slice(s, hi, hi)
+    str.slice(s, lo, hi)
+
+fn instr_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 2
+        return Err(SeUnsupported(feature: "INSTR with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    if btcell.is_null(args[0]) or btcell.is_null(args[1])
+        return Ok(btcell.null_cell())
+    Ok(btcell.of_int(find_text(text_of(args[0]), text_of(args[1]))))
+
+// The one-based position of `needle` in `hay`, or 0 when it is not
+// there, which is INSTR's answer.
+fn find_text(hay: Str, needle: Str) -> Int
+    if str.len(needle) == 0
+        return 1
+    var i = 0
+    var out = 0
+    while out == 0 and i + str.len(needle) <= str.len(hay)
+        if str.slice(hay, i, i + str.len(needle)) == needle
+            out = i + 1
+        i = i + 1
+    out
+
+fn replace_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 3
+        return Err(SeUnsupported(feature: "REPLACE with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    if btcell.is_null(args[0]) or btcell.is_null(args[1]) or btcell.is_null(args[2])
+        return Ok(btcell.null_cell())
+    Ok(btcell.of_str(str.replace(text_of(args[0]), text_of(args[1]), text_of(args[2]))))
+
+fn mod_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 2
+        return Err(SeUnsupported(feature: "MOD with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    runtime_binop(BopMod, args[0], args[1])
+
+fn pow_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 2
+        return Err(SeUnsupported(feature: "POW with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    if btcell.is_null(args[0]) or btcell.is_null(args[1])
+        return Ok(btcell.null_cell())
+    Ok(btcell.of_float(math.pow(num_arg(args[0]), num_arg(args[1]))))
+
+fn ifnull_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 2
+        return Err(SeUnsupported(feature: "IFNULL with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    if btcell.is_null(args[0])
+        Ok(args[1])
+    else
+        Ok(args[0])
+
+fn coalesce_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) == 0
+        return Err(SeUnsupported(feature: "COALESCE with no arguments", offset: 0))
+    var out = btcell.null_cell()
+    var found = false
+    for a in args
+        if not found and not btcell.is_null(a)
+            out = a
+            found = true
+    Ok(out)
+
+fn nullif_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 2
+        return Err(SeUnsupported(feature: "NULLIF with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    if cell_order(args[0], args[1]) == 0 and not btcell.is_null(args[0])
+        Ok(btcell.null_cell())
+    else
+        Ok(args[0])
+
+fn iif_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 3
+        return Err(SeUnsupported(feature: "IIF with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    if truthy(args[0])
+        Ok(args[1])
+    else
+        Ok(args[2])
+
+// `MAX` and `MIN` with more than one argument are scalars: the largest
+// or smallest of the arguments, with a NULL argument answering NULL.
+fn extremum_call(args: [btcell.Cell], want_min: Bool) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) == 0
+        return Err(SeUnsupported(feature: "MAX or MIN with no arguments", offset: 0))
+    var out = args[0]
+    for a in args
+        if btcell.is_null(a)
+            return Ok(btcell.null_cell())
+        let c = cell_order(a, out)
+        if want_min and c < 0
+            out = a
+        else if not want_min and c > 0
+            out = a
+    Ok(out)
+
+fn total_call(args: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    if list.len(args) != 1
+        return Err(SeUnsupported(feature: "TOTAL with " + str.from_int(list.len(args)) + " arguments", offset: 0))
+    var sum = 0.0
+    for a in args
+        if not btcell.is_null(a)
+            sum = sum + num_arg(a)
+    Ok(btcell.of_float(sum))
+
+// What one walk of a plan produced: the rows it read, the page it
+// needs before it can go further, or the fault that stopped it.
+enum Walk
+    WaRows(rows: [[btcell.Cell]])
+    WaNeed(page_id: Int)
+    WaFail(err: sqlast.SqlError)
+
+// Rows a `WITH` binding has made visible to the query body.
+struct CteRows
+    name: Str
+    columns: [Str]
+    rows: [[btcell.Cell]]
+
+// A group of rows sharing one GROUP BY key.
+struct Group
+    rows: [[btcell.Cell]]
+
+// One row of an ORDER BY input, with its sort key cells beside it.
+struct SortEntry
+    keys: [btcell.Cell]
+    row: [btcell.Cell]
+
+// A btree fault reported in this package's error type, because a host
+// answers one error type from `step` and not one per layer.
+fn btree_fault(err: btree.BtreeError) -> sqlast.SqlError
+    match err
+        BadNode(page_id, cause)      =>
+            SeBadPage(page_id: page_id, detail: cause.message())
+        Unexpected(fed, wanted)      =>
+            // cov: skip — the engine feeds btree the page id the cursor asked for
+            SeProtocol(detail: "btree fed " + str.from_int(fed) + " while waiting for " + str.from_int(wanted))
+        Cycle(page_id, depth)        =>
+            SeBadPage(page_id: page_id,
+                detail: "the child pointers close a cycle at depth " + str.from_int(depth))
+        RowTooLarge(key, need, have) =>
+            SeConstraint(constraint: "row size",
+                         detail: "the row at key " + str.from_int(key) + " needs " + str.from_int(need)
+                                 + " bytes and a page holds " + str.from_int(have))
+        Finished                     =>
+            // cov: skip — the engine stops at SDone and never steps a finished cursor
+            SeProtocol(detail: "the cursor was stepped after it had finished")
+
+// Whether a column list is already registered for this name, so that a
+// view never shadows a table of the same name.
+fn entry_named(entries: [sqlplan.ColumnsOf], name: Str) -> Bool
+    var found = false
+    for e in entries
+        if e.table == name
+            found = true
+    found
+
+// The schema in the shape sqlplan's metadata walk reads.
+//
+// A view is registered here for the same reason `scan_source` expands
+// one: a plan that reads a view carries the view's name and nothing
+// else, so a column named against it has to be found against this list.
+// The views are registered in order, so a view over an earlier view
+// resolves through the entry that view already put here.
+fn schema_entries(s: Schema) -> [sqlplan.ColumnsOf]
+    var out: [sqlplan.ColumnsOf] = []
+    for t in s.tables
+        let entry = ColumnsOf { table: t.name, columns: col_names(t.columns) }
+        out = list.push(out, entry)
+    for v in s.views
+        if not entry_named(out, v.name)
+            let entry = ColumnsOf { table: v.name,
+                                    columns: sqlplan.output_columns(sqlplan.lower(v.body), out) }
+            out = list.push(out, entry)
+    out
+
+// One table's column names.
+fn col_names(cols: [sqlast.ColDef]) -> [Str]
+    var out: [Str] = list.map(cols, c => c.name)
+    out
+
+// A run of NULL cells, which is what an outer join pads with.
+fn nulls(n: Int) -> [btcell.Cell]
+    var out: [btcell.Cell] = []
+    var i = 0
+    while i < n
+        out = list.push(out, btcell.null_cell())
+        i = i + 1
+    out
+
+// The bytes of a page the host has fed, or `None` when it has not.
+fn cached(e: Engine, page_id: Int) -> ?[Int]
+    var out: ?[Int] = None
+    for f in e.fed
+        if f.page_id == page_id
+            out = Some(list.clone(f.bytes))
+    out
+
+// The column names a plan node's input rows carry.  A binding in
+// scope is the one case the schema cannot answer, so the `WITH` names
+// go in beside the tables: without them a recursive body's filter and
+// projection — which read the name the CTE is bound to, not a scan
+// that `output_columns` can look up — are evaluated against no names
+// at all.
+fn input_names(p: sqlplan.Plan, e: Engine, ctes: [CteRows]) -> [Str]
+    var entries = schema_entries(e.schema)
+    list.append(entries, list.map(ctes, c => ColumnsOf { table: c.name, columns: list.clone(c.columns) }))
+    sqlplan.output_columns(p, entries)
+
+// The rows a `WITH` binding holds, or `None` when the name is not one.
+fn cte_of(ctes: [CteRows], name: Str) -> ?CteRows
+    var out: ?CteRows = None
+    for c in ctes
+        if c.name == name
+            let copy = CteRows { name: c.name, columns: list.clone(c.columns), rows: list.clone(c.rows) }
+            out = Some(copy)
+    out
+
+// Every row of one tree, in key order, or the page the walk needs.
+//
+// The host's answer arrives in the engine's page cache, so a walk that
+// stalls is restarted from the top and re-feeds what it already holds.
+// That is why a page already in the cache is consumed here and never
+// reaches the host a second time.
+fn scan_rows(root_page: Int, e: Engine) -> Walk
+    if root_page <= 0
+        return WaRows(rows: [])
+    let t = btree.open(root_page, 0, 1)
+    var cur = btree.scan(t)
+    var rows: [[btcell.Cell]] = []
+    while true
+        let pr = btree.step(cur)
+        cur = pr.cursor
+        match pr.step
+            SRow(_, row)  =>
+                rows = list.push(rows, row[:])
+            SDone(_)      =>
+                return WaRows(rows)
+            SRequest(req) =>
+                match req
+                    PrNeedPage(page_id) =>
+                        match cached(e, page_id)
+                            Some(bytes) =>
+                                cur = btree.feed_page(cur, page_id, bytes)
+                            None        =>
+                                return WaNeed(page_id: page_id)
+                    _                   =>
+                        // cov: skip — a read walk asks for pages and never for a change
+                        return WaFail(err: SeProtocol(detail: "a read asked the host to change a page"))
+            SFailed(err)  =>
+                return WaFail(err: btree_fault(err))
+
+// One source in a FROM clause: a WITH binding, a base table, or a
+// view, whose stored body stands in for the name.
+fn scan_source(table: Str, e: Engine, ctes: [CteRows]) -> Walk
+    match cte_of(ctes, table)
+        Some(c) => WaRows(c.rows)
+        None    =>
+            match schema_table(e.schema, table)
+                Some(t) => scan_rows(t.root_page, e)
+                None    =>
+                    match view_of(e.schema, table)
+                        Some(v) => run_plan(sqlplan.lower(v.body), e, ctes)
+                        None    => WaFail(err: SeNoSuchTable(name: table))
+
+// The view of this name, or `None`.
+fn view_of(s: Schema, name: Str) -> ?ViewDef
+    var out: ?ViewDef = None
+    for v in s.views
+        if v.name == name
+            out = Some(v)
+    out
+
+// A chain of joins, left to right.  Each step's combined row is the
+// left side's cells followed by the right side's, which is the order
+// the ON predicate and the projection both read them in.
+fn run_join(left: sqlplan.Plan, joins: [sqlplan.JoinStep], e: Engine, ctes: [CteRows]) -> Walk
+    match run_plan(left, e, ctes)
+        WaFail(x)    => WaFail(x)
+        WaNeed(id)   => WaNeed(page_id: id)
+        WaRows(rows) =>
+            var acc = rows[:]
+            var names = input_names(left, e, ctes)
+            for step in joins
+                let right_cols = input_names(step.right, e, ctes)
+                match run_plan(step.right, e, ctes)
+                    WaFail(x)    =>
+                        return WaFail(x)
+                    WaNeed(id)   =>
+                        return WaNeed(page_id: id)
+                    WaRows(more) =>
+                        let combined = list.concat(names, right_cols)
+                        match join_step(step, acc, more, combined, names, right_cols)
+                            Err(x)     =>
+                                return WaFail(err: x)
+                            Ok(joined) =>
+                                acc = joined[:]
+                                names = combined[:]
+            WaRows(acc)
+
+// One join step over the rows already gathered.  An unmatched row on
+// the outer side is padded with NULLs rather than dropped, and a right
+// or full join pads the side that came earlier.
+fn join_step(step: sqlplan.JoinStep, left: [[btcell.Cell]], right: [[btcell.Cell]], names: [Str],
+             left_names: [Str], right_names: [Str]) -> Result<[[btcell.Cell]], sqlast.SqlError>
+    var out: [[btcell.Cell]] = []
+    var right_hit: [Bool] = list.map(right, r => false)
+    let width = list.len(right_names)
+    var li = 0
+    for l in left
+        var matched = false
+        var ri = 0
+        for r in right
+            var pair = list.concat(l, r)
+            let v = eval_expr(step.on, names, pair)!
+            if truthy(v)
+                out = list.push(out, pair[:])
+                matched = true
+                right_hit[ri] = true
+            ri = ri + 1
+        if not matched and (step.kind == JkLeft or step.kind == JkFull)
+            let padded = list.concat(l, nulls(width))
+            out = list.push(out, padded[:])
+        li = li + 1
+    if step.kind == JkRight or step.kind == JkFull
+        let left_width = list.len(left_names)
+        var ri = 0
+        for r in right
+            if not right_hit[ri]
+                let padded = list.concat(nulls(left_width), r)
+                out = list.push(out, padded[:])
+            ri = ri + 1
+    Ok(out)
+
+// A filter: the rows the predicate is true for.
+fn filter_plan(input: sqlplan.Plan, predicate: sqlast.Expr, e: Engine, ctes: [CteRows]) -> Walk
+    match run_plan(input, e, ctes)
+        WaFail(x)    => WaFail(x)
+        WaNeed(id)   => WaNeed(page_id: id)
+        WaRows(rows) =>
+            let names = input_names(input, e, ctes)
+            var out: [[btcell.Cell]] = []
+            for row in rows
+                match eval_expr(predicate, names, row)
+                    Err(x) =>
+                        return WaFail(err: x)
+                    Ok(v)  =>
+                        if truthy(v)
+                            out = list.push(out, row[:])
+            WaRows(out)
+
+// A projection: one output row per input row.
+//
+// A `DISTINCT` directly beneath it is the projection's own dedupe: the
+// plan keeps Project at the top so ORDER BY and DISTINCT can name a
+// column the select list dropped, and `SELECT DISTINCT b` still means
+// the repeats of `b` and not the repeats of the wider scanned row.
+fn project_plan(input: sqlplan.Plan, items: [sqlast.SelItem], e: Engine, ctes: [CteRows]) -> Walk
+    match input
+        PDistinct(inner) =>
+            match project_plan(inner, items, e, ctes)
+                WaFail(x)    => WaFail(x)
+                WaNeed(id)   => WaNeed(page_id: id)
+                WaRows(rows) => WaRows(distinct_rows(rows))
+        _                =>
+            match run_plan(input, e, ctes)
+                WaFail(x)    => WaFail(x)
+                WaNeed(id)   => WaNeed(page_id: id)
+                WaRows(rows) =>
+                    let names = input_names(input, e, ctes)
+                    var out: [[btcell.Cell]] = []
+                    for row in rows
+                        match project_row(items, names, row)
+                            Err(x) =>
+                                return WaFail(err: x)
+                            Ok(v)  =>
+                                out = list.push(out, v[:])
+                    WaRows(out)
+
+// One row of a projection.
+fn project_row(items: [sqlast.SelItem], names: [Str],
+               row: [btcell.Cell]) -> Result<[btcell.Cell], sqlast.SqlError>
+    var out: [btcell.Cell] = []
+    for item in items
+        let v = item_value(item, names, row)!
+        out = list.push(out, v)
+    Ok(out)
+
+// One select-list item over one row.
+fn item_value(item: sqlast.SelItem, names: [Str],
+              row: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
+    match item
+        SiColumn(name)            => eval_expr(ExColumn(name: name), names, row)
+        SiExpr(value)             => eval_expr(value, names, row)
+        SiAliased(inner, as_name) => item_value(inner, names, row)
+        // cov: skip — no projection is built above an aggregate
+        SiAgg(call)               => Err(SeUnsupported(feature: "an aggregate outside a grouped query", offset: 0))
+
+// A sorted input.  Insertion sort rather than `list.sort_by`, because
+// the key is a list of cells and the comparator has to carry the terms
+// and the tie rule with it.
+fn sort_plan(input: sqlplan.Plan, order_by: [sqlast.OrderTerm], e: Engine, ctes: [CteRows]) -> Walk
+    match run_plan(input, e, ctes)
+        WaFail(x)    => WaFail(x)
+        WaNeed(id)   => WaNeed(page_id: id)
+        WaRows(rows) =>
+            let names = input_names(input, e, ctes)
+            var entries: [SortEntry] = []
+            for row in rows
+                match keys_of(row, order_by, names)
+                    Err(x)   =>
+                        return WaFail(err: x)
+                    Ok(keys) =>
+                        let entry = SortEntry { keys: keys, row: row }
+                        entries = list.push(entries, entry)
+            var sorted: [SortEntry] = []
+            for x in entries
+                sorted = insert_sorted(sorted, x, order_by)
+            var out: [[btcell.Cell]] = list.map(sorted, x => x.row[:])
+            WaRows(out)
+
+// The sort key cells of one row, one per ORDER BY term.
+fn keys_of(row: [btcell.Cell], terms: [sqlast.OrderTerm],
+           names: [Str]) -> Result<[btcell.Cell], sqlast.SqlError>
+    var out: [btcell.Cell] = []
+    for t in terms
+        let v = eval_expr(t.key, names, row)!
+        out = list.push(out, v)
+    Ok(out)
+
+// `entries` with `x` placed after every entry it does not precede.  A
+// tie keeps the earlier entry first, which is what makes the sort
+// stable.
+fn insert_sorted(entries: [SortEntry], x: SortEntry, terms: [sqlast.OrderTerm]) -> [SortEntry]
+    var out: [SortEntry] = []
+    var placed = false
+    for y in entries
+        if not placed and keys_order(y.keys, x.keys, terms) > 0
+            out = list.push(out, x)
+            placed = true
+        out = list.push(out, y)
+    if not placed
+        out = list.push(out, x)
+    out
+
+// Two key lists by the terms that produced them, as -1, 0 or 1.
+fn keys_order(a: [btcell.Cell], b: [btcell.Cell], terms: [sqlast.OrderTerm]) -> Int
+    var out = 0
+    var decided = false
+    var i = 0
+    while i < list.len(terms) and i < list.len(a) and i < list.len(b) and not decided
+        let c = cell_order(a[i], b[i])
+        if c != 0
+            out = if terms[i].descending
+                0 - c
+            else
+                c
+            decided = true
+        i = i + 1
+    out
+
+// Duplicate rows removed, keeping the first of each.  NULLs compare
+// equal here, which is what DISTINCT means by them.
+fn distinct_plan(input: sqlplan.Plan, e: Engine, ctes: [CteRows]) -> Walk
+    match run_plan(input, e, ctes)
+        WaFail(x)    => WaFail(x)
+        WaNeed(id)   => WaNeed(page_id: id)
+        WaRows(rows) => WaRows(distinct_rows(rows))
+
+fn distinct_rows(rows: [[btcell.Cell]]) -> [[btcell.Cell]]
+    var out: [[btcell.Cell]] = []
+    for row in rows
+        var seen = false
+        for x in out
+            if same_row(row, x)
+                seen = true
+        if not seen
+            out = list.push(out, row[:])
+    out
+
+// True when two rows hold the same cells, NULLs included.
+fn same_row(a: [btcell.Cell], b: [btcell.Cell]) -> Bool
+    if list.len(a) != list.len(b)
+        return false
+    var same = true
+    var i = 0
+    while i < list.len(a) and same
+        if cell_order(a[i], b[i]) != 0
+            same = false
+        i = i + 1
+    same
+
+// A LIMIT and an OFFSET.  A negative limit is no limit, and a negative
+// offset is none either, which is SQLite's reading of both.
+fn limit_plan(input: sqlplan.Plan, limit: ?Int, offset: ?Int, e: Engine, ctes: [CteRows]) -> Walk
+    match run_plan(input, e, ctes)
+        WaFail(x)    => WaFail(x)
+        WaNeed(id)   => WaNeed(page_id: id)
+        WaRows(rows) =>
+            var from = 0
+            if let Some(o) = offset
+                if o > 0
+                    from = o
+            var to = list.len(rows)
+            if let Some(n) = limit
+                if n >= 0
+                    let want = from + n
+                    if want < to
+                        to = want
+            if from >= to
+                WaRows([])
+            else
+                WaRows(rows[from:to])
+
+// A grouped query.  An aggregate with no GROUP BY still answers one
+// row over zero input rows, which is where COUNT(*)'s zero comes from.
+fn aggregate_plan(input: sqlplan.Plan, group_by: [Str], items: [sqlast.SelItem],
+                  having: ?sqlast.Expr, e: Engine, ctes: [CteRows]) -> Walk
+    match run_plan(input, e, ctes)
+        WaFail(x)    => WaFail(x)
+        WaNeed(id)   => WaNeed(page_id: id)
+        WaRows(rows) =>
+            let names = input_names(input, e, ctes)
+            var groups: [Group] = []
+            if list.len(group_by) == 0
+                groups = [Group { rows: rows }]
+            else
+                match groups_of(rows, group_by, names)
+                    Err(x) =>
+                        return WaFail(err: x)
+                    Ok(gs) =>
+                        groups = gs[:]
+            var out: [[btcell.Cell]] = []
+            for g in groups
+                match group_output(items, g, names)
+                    Err(x)  =>
+                        return WaFail(err: x)
+                    Ok(row) =>
+                        match having_ok(having, items, g, names, row)
+                            Err(x)   =>
+                                return WaFail(err: x)
+                            Ok(keep) =>
+                                if keep
+                                    out = list.push(out, row[:])
+            WaRows(out)
+
+// The input rows split into groups by their key cells, in the order the
+// first row of each group appeared.
+fn groups_of(rows: [[btcell.Cell]], group_by: [Str],
+             names: [Str]) -> Result<[Group], sqlast.SqlError>
+    var keys: [[btcell.Cell]] = []
+    var buckets: [[[btcell.Cell]]] = []
+    for row in rows
+        var key: [btcell.Cell] = []
+        for name in group_by
+            let Some(i) = column_index(names, name) else return Err(SeNoSuchColumn(table: "", column: name))
+            key = list.push(key, row[i])
+        var slot = 0 - 1
+        var j = 0
+        for k in keys
+            if slot < 0 and same_row(k, key)
+                slot = j
+            j = j + 1
+        if slot < 0
+            keys = list.push(keys, key)
+            buckets = list.push(buckets, [row[:]])
+        else
+            buckets[slot] = list.push(buckets[slot], row[:])
+    var out: [Group] = []
+    for b in buckets
+        let g = Group { rows: b }
+        out = list.push(out, g)
+    Ok(out)
+
+// One group's output row, item by item.
+fn group_output(items: [sqlast.SelItem], g: Group,
+                names: [Str]) -> Result<[btcell.Cell], sqlast.SqlError>
+    var out: [btcell.Cell] = []
+    for item in items
+        let v = group_item(item, g, names)!
+        out = list.push(out, v)
+    Ok(out)
+
+// One select-list item over one group.  A column outside an aggregate
+// answers the first row's cell, which is SQLite's rule for it.
+fn group_item(item: sqlast.SelItem, g: Group, names: [Str]) -> Result<btcell.Cell, sqlast.SqlError>
+    let first = first_row(g, names)
+    match item
+        SiAgg(call)               => agg_value(call, g.rows, names)
+        SiColumn(name)            =>
+            match column_index(names, name)
+                Some(i) => Ok(first[i])
+                None    => Err(SeNoSuchColumn(table: "", column: name))
+        SiExpr(value)             =>
+            let folded = fold_aggs(value, g, names)!
+            eval_expr(folded, names, first)
+        SiAliased(inner, as_name) => group_item(inner, g, names)
+
+// A group's first row, padded with NULLs when there is none, so that a
+// bare column beside an aggregate still reads a cell.
+fn first_row(g: Group, names: [Str]) -> [btcell.Cell]
+    if list.len(g.rows) > 0
+        g.rows[0][:]
+    else
+        nulls(list.len(names))
+
+// A HAVING clause.  It may name a select-list alias, so it is read
+// over the output row first and the input row after it.
+fn having_ok(having: ?sqlast.Expr, items: [sqlast.SelItem], g: Group, names: [Str],
+             out_row: [btcell.Cell]) -> Result<Bool, sqlast.SqlError>
+    match having
+        None    => Ok(true)
+        Some(e) =>
+            let folded = fold_aggs(e, g, names)!
+            let item_names = item_names_of(items, names)
+            let merged_names = list.concat(item_names, names)
+            let merged_row = list.concat(out_row, first_row(g, names))
+            let v = eval_expr(folded, merged_names, merged_row)!
+            Ok(truthy(v))
+
+// The names of a select list's output columns, which is how a HAVING
+// clause reaches an alias.
+fn item_names_of(items: [sqlast.SelItem], names: [Str]) -> [Str]
+    var out: [Str] = list.map(items, item => item_name_of(item))
+    out
+
+fn item_name_of(item: sqlast.SelItem) -> Str
+    match item
+        SiColumn(name)            => name
+        SiAliased(inner, as_name) => as_name
+        _                         => ""
+
+// Every aggregate in an expression replaced by its value over this
+// group.  A HAVING clause and a mixed select item both need it, and
+// both need the non-aggregate parts left alone.  An arm outside the
+// list below holds no aggregate, so it is answered unchanged.
+fn fold_aggs(e: sqlast.Expr, g: Group, names: [Str]) -> Result<sqlast.Expr, sqlast.SqlError>
+    // Each recursion is unwrapped with `!`, which returns the fault as
+    // this call's answer.  `agg_value` below never faults — a column it
+    // cannot find reads NULL — so the rewrite is also what keeps this
+    // function free of arms no input can reach.
+    match e
+        ExAgg(call)                            =>
+            let v = agg_value(call, g.rows, names)!
+            Ok(ExLiteral(value: v))
+        ExCompare(op, l, r)                    =>
+            let a = fold_aggs(l, g, names)!
+            let b = fold_aggs(r, g, names)!
+            Ok(ExCompare(op: op, lhs: a, rhs: b))
+        ExBinop(op, l, r)                      =>
+            let a = fold_aggs(l, g, names)!
+            let b = fold_aggs(r, g, names)!
+            Ok(ExBinop(op: op, lhs: a, rhs: b))
+        ExAnd(l, r)                            =>
+            let a = fold_aggs(l, g, names)!
+            let b = fold_aggs(r, g, names)!
+            Ok(ExAnd(lhs: a, rhs: b))
+        ExOr(l, r)                             =>
+            let a = fold_aggs(l, g, names)!
+            let b = fold_aggs(r, g, names)!
+            Ok(ExOr(lhs: a, rhs: b))
+        ExIsDistinct(l, r, negated)            =>
+            let a = fold_aggs(l, g, names)!
+            let b = fold_aggs(r, g, names)!
+            Ok(ExIsDistinct(lhs: a, rhs: b, negated: negated))
+        ExNullif(l, r)                         =>
+            let a = fold_aggs(l, g, names)!
+            let b = fold_aggs(r, g, names)!
+            Ok(ExNullif(lhs: a, rhs: b))
+        ExNot(operand)                         =>
+            let a = fold_aggs(operand, g, names)!
+            Ok(ExNot(operand: a))
+        ExBitNot(operand)                      =>
+            let a = fold_aggs(operand, g, names)!
+            Ok(ExBitNot(operand: a))
+        ExIsNull(operand, negated)             =>
+            let a = fold_aggs(operand, g, names)!
+            Ok(ExIsNull(operand: a, negated: negated))
+        ExCast(operand, ty)                    =>
+            let a = fold_aggs(operand, g, names)!
+            Ok(ExCast(operand: a, ty: ty))
+        ExBetween(operand, low, high, negated) =>
+            let a = fold_aggs(operand, g, names)!
+            let lo = fold_aggs(low, g, names)!
+            let hi = fold_aggs(high, g, names)!
+            Ok(ExBetween(operand: a, low: lo, high: hi, negated: negated))
+        ExCoalesce(args)                       =>
+            let vs = fold_agg_list(args, g, names)!
+            Ok(ExCoalesce(args: vs))
+        ExIn(operand, values, negated)         =>
+            let a = fold_aggs(operand, g, names)!
+            let vs = fold_agg_list(values, g, names)!
+            Ok(ExIn(operand: a, values: vs, negated: negated))
+        ExCase(conditions, results, otherwise) =>
+            let cs = fold_agg_list(conditions, g, names)!
+            let rs = fold_agg_list(results, g, names)!
+            match otherwise
+                None    => Ok(ExCase(conditions: cs, results: rs, otherwise: None))
+                Some(o) =>
+                    let f = fold_aggs(o, g, names)!
+                    Ok(ExCase(conditions: cs, results: rs, otherwise: Some(f)))
+        _                                      => Ok(e)
+
+// A list of expressions folded, each aggregate in it replaced.
+fn fold_agg_list(es: [sqlast.Expr], g: Group,
+                 names: [Str]) -> Result<[sqlast.Expr], sqlast.SqlError>
+    var out: [sqlast.Expr] = []
+    for e in es
+        let folded = fold_aggs(e, g, names)!
+        out = list.push(out, folded)
+    Ok(out)
+
+// One aggregate over one group's rows.
+fn agg_value(call: sqlast.AggCall, rows: [[btcell.Cell]],
+             names: [Str]) -> Result<btcell.Cell, sqlast.SqlError>
+    let cells = agg_cells(call, rows, names)
+    let seen = if call.distinct
+        distinct_cells(cells)
+    else
+        cells
+    match call.kind
+        AkCount         => Ok(btcell.of_int(list.len(rows)))
+        AkCountCol      => Ok(btcell.of_int(count_present(seen)))
+        AkCountDistinct => Ok(btcell.of_int(list.len(distinct_cells(seen))))
+        AkSum           =>
+            match sum_cells(seen)
+                Some(f) => Ok(btcell.of_float(f))
+                None    => Ok(btcell.null_cell())
+        AkTotal         => Ok(btcell.of_float(sum_cells(seen) ?? 0.0))
+        AkAvg           =>
+            match sum_cells(seen)
+                Some(f) => Ok(btcell.of_float(f / count_present(seen) as Float))
+                None    => Ok(btcell.null_cell())
+        AkMin           => Ok(extremum(seen, true))
+        AkMax           => Ok(extremum(seen, false))
+        AkGroupConcat   => group_concat(seen, call.separator)
+        AkMedian        =>
+            match median_of(seen)
+                Some(f) => Ok(btcell.of_float(f))
+                None    => Ok(btcell.null_cell())
+
+// The cells an aggregate reads: the named column of every row, or the
+// rows themselves for COUNT(*).
+fn agg_cells(call: sqlast.AggCall, rows: [[btcell.Cell]], names: [Str]) -> [btcell.Cell]
+    if call.kind == AkCount or call.column == "*"
+        var out: [btcell.Cell] = []
+        for row in rows
+            if list.len(row) > 0
+                out = list.push(out, row[0])
+        out
+    else
+        var out: [btcell.Cell] = []
+        match column_index(names, call.column)
+            Some(i) =>
+                for row in rows
+                    if i < list.len(row)
+                        out = list.push(out, row[i])
+            // cov: skip — a column the table lacks is refused as `no such column` before any row is folded, so an aggregate's column is always one of `names`
+            None    => ()
+        out
+
+// The cells with duplicates removed, NULLs kept as one value.
+fn distinct_cells(cells: [btcell.Cell]) -> [btcell.Cell]
+    var out: [btcell.Cell] = []
+    for c in cells
+        var seen = false
+        for x in out
+            if cell_order(c, x) == 0
+                seen = true
+        if not seen
+            out = list.push(out, c)
+    out
+
+// How many cells are not NULL.
+fn count_present(cells: [btcell.Cell]) -> Int
+    var out = 0
+    for c in cells
+        if not btcell.is_null(c)
+            out = out + 1
+    out
+
+// The sum of the numeric cells, or `None` when none of them is one.
+fn sum_cells(cells: [btcell.Cell]) -> ?Float
+    var sum = 0.0
+    var found = false
+    for c in cells
+        match numeric_of(c)
+            Some(f) =>
+                sum = sum + f
+                found = true
+            None    =>
+                if not btcell.is_null(c)
+                    sum = sum + num_arg(c)
+                    found = true
+    if found
+        Some(sum)
+    else
+        None
+
+// The smallest or largest cell, ignoring NULLs.
+fn extremum(cells: [btcell.Cell], want_min: Bool) -> btcell.Cell
+    var out = btcell.null_cell()
+    var found = false
+    for c in cells
+        if not btcell.is_null(c)
+            if not found
+                out = c
+                found = true
+            else
+                let order = cell_order(c, out)
+                if want_min and order < 0
+                    out = c
+                else if not want_min and order > 0
+                    out = c
+    out
+
+// The non-NULL cells' text joined by the separator, or NULL when there
+// are none, which is GROUP_CONCAT's answer to an empty group.
+fn group_concat(cells: [btcell.Cell], sep: Str) -> Result<btcell.Cell, sqlast.SqlError>
+    var parts: [Str] = []
+    for c in cells
+        if not btcell.is_null(c)
+            parts = list.push(parts, text_of(c))
+    if list.len(parts) == 0
+        Ok(btcell.null_cell())
+    else
+        Ok(btcell.of_str(str.join(parts, sep)))
+
+// The middle of the numeric cells, averaged for an even count.
+fn median_of(cells: [btcell.Cell]) -> ?Float
+    var nums: [Float] = []
+    for c in cells
+        if let Some(f) = numeric_of(c)
+            nums = list.push(nums, f)
+    if list.len(nums) == 0
+        return None
+    let sorted = asc_floats(nums)
+    let n = list.len(sorted)
+    if n % 2 == 1
+        Some(sorted[(n - 1) / 2])
+    else
+        Some((sorted[n / 2 - 1] + sorted[n / 2]) / 2.0)
+
+// The floats in ascending order.  Insertion sort again, because the
+// list is short and a stable order is not needed for numbers.
+fn asc_floats(xs: [Float]) -> [Float]
+    var out: [Float] = []
+    for x in xs
+        var placed = false
+        var acc: [Float] = []
+        for y in out
+            if not placed and x < y
+                acc = list.push(acc, x)
+                placed = true
+            acc = list.push(acc, y)
+        if not placed
+            acc = list.push(acc, x)
+        out = acc
+    out
+
+// The row source a query wrote out: VALUES, and an INSERT's row list.
+// Every cell is a constant, because no row exists yet to read.
+fn values_plan(rows: [[sqlast.Expr]]) -> Walk
+    var out: [[btcell.Cell]] = []
+    for r in rows
+        match eval_all(r, [], [])
+            Err(x) =>
+                // cov: skip — the only PValues a run reaches is the empty row of a query with no FROM
+                return WaFail(err: x)
+            Ok(v)  =>
+                out = list.push(out, v[:])
+    WaRows(out)
+
+// UNION, INTERSECT and EXCEPT.
+fn setop_plan(left: sqlplan.Plan, op: sqlast.SetOp, all: Bool, right: sqlplan.Plan, e: Engine,
+              ctes: [CteRows]) -> Walk
+    match run_plan(left, e, ctes)
+        WaFail(x)  => WaFail(x)
+        WaNeed(id) => WaNeed(page_id: id)
+        WaRows(ls) =>
+            match run_plan(right, e, ctes)
+                WaFail(x)  => WaFail(x)
+                WaNeed(id) => WaNeed(page_id: id)
+                WaRows(rs) =>
+                    let both = list.concat(ls, rs)
+                    match op
+                        SoUnion     =>
+                            if all
+                                WaRows(both)
+                            else
+                                WaRows(distinct_rows(both))
+                        SoIntersect => WaRows(rows_both(ls, rs, true, all))
+                        SoExcept    => WaRows(rows_both(ls, rs, false, all))
+
+// The rows of the left side that are, or are not, in the right side.
+fn rows_both(ls: [[btcell.Cell]], rs: [[btcell.Cell]], want_in: Bool, all: Bool) -> [[btcell.Cell]]
+    let source = if all
+        ls
+    else
+        distinct_rows(ls)
+    var out: [[btcell.Cell]] = []
+    for l in source
+        var hit = false
+        for r in rs
+            if same_row(l, r)
+                hit = true
+        if hit == want_in
+            out = list.push(out, l[:])
+    out
+
+// A recursive CTE: the anchor's rows, then the body run over the rows
+// the round before produced, to a fixed point or to a cap that keeps a
+// runaway body from looping forever.
+fn run_recursive(anchor: sqlplan.Plan, body: sqlplan.Plan, name: Str, e: Engine,
+                 ctes: [CteRows]) -> Walk
+    match run_plan(anchor, e, ctes)
+        WaFail(x)     => WaFail(x)
+        WaNeed(id)    => WaNeed(page_id: id)
+        WaRows(start) =>
+            let anchor_names = sqlplan.output_columns(anchor, schema_entries(e.schema))
+            var out = distinct_rows(start)
+            var feed = list.clone(out)
+            var round = 0
+            let capped = 1000
+            while round < capped and list.len(feed) > 0
+                let binding = CteRows { name: name, columns: anchor_names, rows: feed }
+                let scope = list.push(list.clone(ctes), binding)
+                match run_plan(body, e, scope)
+                    WaFail(x)    =>
+                        return WaFail(x)
+                    WaNeed(id)   =>
+                        return WaNeed(page_id: id)
+                    WaRows(more) =>
+                        var fresh: [[btcell.Cell]] = []
+                        for r in more
+                            if not in_rows(out, r)
+                                out = list.push(out, r[:])
+                                fresh = list.push(fresh, r[:])
+                        feed = fresh
+                round = round + 1
+            WaRows(out)
+
+// True when this row is already among those collected.
+fn in_rows(rows: [[btcell.Cell]], row: [btcell.Cell]) -> Bool
+    var hit = false
+    for x in rows
+        if same_row(x, row)
+            hit = true
+    hit
+
+// One plan node run to completion, or to the page it needs next.
+fn run_plan(p: sqlplan.Plan, e: Engine, ctes: [CteRows]) -> Walk
+    match p
+        PScan(table, as_name)                      => scan_source(table, e, ctes)
+        PSubquery(inner, as_name)                  => run_plan(inner, e, ctes)
+        PJoin(left, joins)                         => run_join(left, joins, e, ctes)
+        PFilter(input, predicate)                  => filter_plan(input, predicate, e, ctes)
+        PAggregate(input, group_by, items, having) => aggregate_plan(input, group_by, items, having, e, ctes)
+        PSort(input, order_by)                     => sort_plan(input, order_by, e, ctes)
+        PDistinct(input)                           => distinct_plan(input, e, ctes)
+        PLimit(input, limit, offset)               => limit_plan(input, limit, offset, e, ctes)
+        PProject(input, items)                     => project_plan(input, items, e, ctes)
+        PWindow(input, calls)                      =>
+            WaFail(err: SeUnsupported(feature: "a window function", offset: 0))
+        PSetOp(left, op, all, right)               => setop_plan(left, op, all, right, e, ctes)
+        PRecursive(anchor, body, name)             => run_recursive(anchor, body, name, e, ctes)
+        PValues(rows)                              => values_plan(rows)
+// What one relay of a write cursor came to.
+enum Wrote
+    // The step has an answer for the host and the cursor is parked.
+    WoAnswer(advance: Advance)
+    // A finished write: the tree it left behind and the rows it wrote.
+    WoDone(engine: Engine, tree: btree.Tree, written: Int)
+    // Nothing the host must do; the caller goes on with the next row.
+    WoNext(engine: Engine, statement: Statement)
+    WoFail(err: sqlast.SqlError, engine: Engine, statement: Statement)
+
+// Every row of one tree with the key it sits under, which is what a
+// deletion needs and a projection does not.
+enum Keyed
+    KeRows(keys: [Int], rows: [[btcell.Cell]])
+    KeNeed(page_id: Int)
+    KeFail(err: sqlast.SqlError)
+
+// The engine as it is when a statement has finished with it.
+fn sr_done(e: Engine, st: Statement) -> Advance
+    Advance { engine: e,
+        statement: with_affected(st, st.affected),
+        result: SrDone(rows_affected: st.affected) }
+
+// The engine answering a fault, with the statement marked so that
+// every later step repeats it.
+fn sr_error(e: Engine, st: Statement, x: sqlast.SqlError) -> Advance
+    Advance { engine: e, statement: fail_stmt(st, x), result: SrError(err: x) }
+
+// The statement with a new position, everything else carried over.
+fn with_affected(st: Statement, n: Int) -> Statement
+    Statement { stmt: st.stmt, plan: st.plan, columns: list.clone(st.columns), affected: n,
+                cursors: list.clone(st.cursors), failed: st.failed }
+
+// The statement with these cursors, and this position.
+fn set_cursors(st: Statement, cursors: [btree.Cursor], n: Int) -> Statement
+    Statement { stmt: st.stmt, plan: st.plan, columns: list.clone(st.columns), affected: n,
+                cursors: list.clone(cursors), failed: st.failed }
+
+// The statement marked failed, with nothing parked in it.
+fn fail_stmt(st: Statement, x: sqlast.SqlError) -> Statement
+    Statement { stmt: st.stmt, plan: st.plan, columns: list.clone(st.columns), affected: st.affected,
+                cursors: [], failed: Some(x) }
+
+// The engine waiting on something.
+fn with_awaiting(e: Engine, n: Int) -> Engine
+    Engine { schema: e.schema, fed: list.clone(e.fed), awaiting_page: n }
+
+// The engine over a new schema, with the page cache dropped: a page
+// fed before the change may describe the tree the change replaced.
+fn with_schema_kept(e: Engine, s: Schema) -> Engine
+    Engine { schema: s, fed: [], awaiting_page: 0 }
+
+// The engine after a write to one table: its new root, its next rowid
+// and its high-water mark, and no cached page from before the write.
+fn settle(e: Engine, t: TableDef, tree: btree.Tree, key: Int) -> Engine
+    var next = t.next_rowid
+    if key + 1 > next
+        next = key + 1
+    var high = t.auto_increment_high
+    if key > high
+        high = key
+    let t2 = TableDef { name: t.name, columns: list.clone(t.columns), checks: list.clone(t.checks),
+                        foreign_keys: list.clone(t.foreign_keys), root_page: tree.root,
+                        next_rowid: next, auto_increment_high: high }
+    with_schema_kept(e, schema_with_table(e.schema, t2))
+
+// Step a write cursor, answering from the cache what it asked for and
+// relaying the rest.  A page the host fed before the write is not
+// trusted after one, because the write is what changed the tree.
+fn drive_write(e: Engine, st: Statement, start: btree.Cursor) -> Wrote
+    var c = start
+    var e2 = e
+    if e2.awaiting_page < 0 - 1
+        c = btree.feed_alloc(c, 0 - e2.awaiting_page)
+        e2 = with_awaiting(e2, 0)
+    var going = true
+    var out = WoNext(engine: e2, statement: st)
+    while going
+        let p = btree.step(c)
+        c = p.cursor
+        match p.step
+            // cov: skip — a btree write cursor answers no rows
+            SRow(_, row)   =>
+                out = WoFail(err: SeProtocol(detail: "a write cursor answered a row"), engine: e2,
+                             statement: set_cursors(st, [], st.affected))
+                going = false
+            SDone(written) =>
+                out = WoDone(engine: e2, tree: btree.tree_of(c), written: written)
+                going = false
+            SRequest(req)  =>
+                match req
+                    PrNeedPage(page_id)         =>
+                        match cached(e2, page_id)
+                            Some(bytes) =>
+                                c = btree.feed_page(c, page_id, bytes)
+                            None        =>
+                                out = WoAnswer(advance: Advance { engine: with_awaiting(e2, page_id),
+                                                                  statement: set_cursors(st, [c], st.affected),
+                                                                  result: SrPage(request: PrNeedPage(page_id: page_id)) })
+                                going = false
+                    PrAllocPage(kind)           =>
+                        out = WoAnswer(advance: Advance { engine: with_awaiting(e2, 0 - 1),
+                                                          statement: set_cursors(st, [c], st.affected),
+                                                          result: SrPage(request: PrAllocPage(kind: kind)) })
+                        going = false
+                    PrWritePage(page_id, bytes) =>
+                        out = WoAnswer(advance: Advance { engine: with_awaiting(e2, 0),
+                                                          statement: set_cursors(st, [c], st.affected),
+                                                          result: SrPage(request: PrWritePage(page_id: page_id, bytes: bytes)) })
+                        going = false
+                    PrFreePage(page_id)         =>
+                        out = WoAnswer(advance: Advance { engine: with_awaiting(e2, 0),
+                                                          statement: set_cursors(st, [c], st.affected),
+                                                          result: SrPage(request: PrFreePage(page_id: page_id)) })
+                        going = false
+            SFailed(err)   =>
+                out = WoFail(err: btree_fault(err), engine: e2, statement: set_cursors(st, [], st.affected))
+                going = false
+    out
+
+// Every row of one tree with the key it sits under.
+fn scan_keyed(root_page: Int, e: Engine) -> Keyed
+    let t = btree.open(root_page, 0, 1)
+    var cur = btree.scan(t)
+    var keys: [Int] = []
+    var rows: [[btcell.Cell]] = []
+    while true
+        let pr = btree.step(cur)
+        cur = pr.cursor
+        match pr.step
+            SRow(key, row) =>
+                keys = list.push(keys, key)
+                rows = list.push(rows, row[:])
+            SDone(_)       =>
+                return KeRows(keys: keys, rows: rows)
+            SRequest(req)  =>
+                match req
+                    PrNeedPage(page_id) =>
+                        match cached(e, page_id)
+                            Some(bytes) =>
+                                cur = btree.feed_page(cur, page_id, bytes)
+                            None        =>
+                                return KeNeed(page_id: page_id)
+                    // cov: skip — a read walk asks for pages and never for a change
+                    _                   =>
+                        return KeFail(err: SeProtocol(detail: "a read asked the host to change a page"))
+            SFailed(err)   =>
+                return KeFail(err: btree_fault(err))
+
+// The first row the WHERE accepts, or `None` when it accepts none.
+fn first_matching(rows: [[btcell.Cell]], where_clause: ?sqlast.Expr,
+                  names: [Str]) -> Result<?Int, sqlast.SqlError>
+    var i = 0
+    for row in rows
+        var keep = true
+        match where_clause
+            Some(w) =>
+                let v = eval_expr(w, names, row)!
+                if not truthy(v)
+                    keep = false
+            None    =>
+                let _ = keep
+        if keep
+            return Ok(Some(i))
+        i = i + 1
+    Ok(None)
+
+// The cells of one INSERT row: the values written, the defaults for
+// the columns it does not name, and affinity on the way in.  A NOT
+// NULL column with no value stops the row.
+fn insert_cells(t: TableDef, ins: sqlast.Insert,
+                exprs: [sqlast.Expr]) -> Result<[btcell.Cell], sqlast.SqlError>
+    var values: [btcell.Cell] = []
+    if list.len(exprs) > 0
+        let vs = eval_all(exprs, [], [])!
+        values = vs[:]
+    var out: [btcell.Cell] = []
+    var i = 0
+    for col in t.columns
+        var raw = btcell.null_cell()
+        var given = false
+        match target_slot(ins, col.name)
+            Some(slot) if slot < list.len(values)                       =>
+                raw = values[slot]
+                given = true
+            None if list.len(ins.columns) == 0 and i < list.len(values) =>
+                raw = values[i]
+                given = true
+            _                                                           => ()
+        if not given
+            match col.default_value
+                Some(d) =>
+                    raw = d
+                    given = true
+                None    =>
+                    let _ = given
+        if col.not_null and btcell.is_null(raw)
+            return Err(SeConstraint(constraint: "NOT NULL", detail: "the column " + col.name + " may not be NULL"))
+        out = list.push(out, apply_affinity(raw, col.ty))
+        i = i + 1
+    let _ = check_row(t, out)!
+    Ok(out)
+
+// Where a named column sits in the INSERT's value list, or `None` when
+// the statement writes positionally.
+fn target_slot(ins: sqlast.Insert, name: Str) -> ?Int
+    if list.len(ins.columns) == 0
+        None
+    else
+        column_index(ins.columns, name)
+
+// The CHECK constraints of one table, over one row.
+fn check_row(t: TableDef, cells: [btcell.Cell]) -> Result<Int, sqlast.SqlError>
+    let names = col_names(t.columns)
+    for c in t.checks
+        let v = eval_expr(c, names, cells)!
+        if not truthy(v)
+            return Err(SeConstraint(constraint: "CHECK", detail: "a row of " + t.name + " fails a CHECK"))
+    var i = 0
+    for col in t.columns
+        match col.check
+            Some(c) =>
+                if i < list.len(cells)
+                    let v = eval_expr(c, names, cells)!
+                    if not truthy(v)
+                        return Err(SeConstraint(constraint: "CHECK",
+                                                detail: "the column " + col.name + " fails a CHECK"))
+            None    =>
+                let _ = i
+        i = i + 1
+    Ok(0)
+
+// The rowid an INSERT row takes: the primary key it carries, or the
+// table's next rowid.
+fn insert_key(t: TableDef, cells: [btcell.Cell]) -> Int
+    var key = t.next_rowid
+    var found = false
+    var i = 0
+    for col in t.columns
+        if col.primary_key and col.ty == CtInteger and i < list.len(cells)
+            if let Some(n) = int_of_cell(cells[i])
+                key = n
+                found = true
+        i = i + 1
+    if found and key >= 1
+        key
+    else
+        t.next_rowid
+
+// The cursor for one INSERT row, with the key it will take.
+fn begin_row(t: TableDef, ins: sqlast.Insert,
+             exprs: [sqlast.Expr]) -> Result<(btree.Cursor, Int), sqlast.SqlError>
+    let cells = insert_cells(t, ins, exprs)!
+    let key = insert_key(t, cells)
+    Ok((btree.insert(btree.open(t.root_page, 0, 1), key, cells), key))
+
+// The tables of one schema without this name.
+fn tables_without(ts: [TableDef], name: Str) -> [TableDef]
+    var out: [TableDef] = []
+    for t in ts
+        if t.name != name
+            out = list.push(out, t)
+    out
+
+// The views of one schema without this name.
+fn views_without(vs: [ViewDef], name: Str) -> [ViewDef]
+    var out: [ViewDef] = []
+    for v in vs
+        if v.name != name
+            out = list.push(out, v)
+    out
+
+// The indexes of one schema without this name.
+fn indexes_without(xs: [IndexDef], name: Str) -> [IndexDef]
+    var out: [IndexDef] = []
+    for x in xs
+        if x.name != name
+            out = list.push(out, x)
+    out
+
+// The triggers of one schema without this name.
+fn triggers_without(xs: [sqlast.Trigger], name: Str) -> [sqlast.Trigger]
+    var out: [sqlast.Trigger] = []
+    for x in xs
+        if x.name != name
+            out = list.push(out, x)
+    out
+
+// A schema with one more view, replacing any of that name.
+fn schema_with_view(s: Schema, v: ViewDef) -> Schema
+    Schema { tables: list.clone(s.tables), views: list.push(views_without(s.views, v.name), v),
+             triggers: list.clone(s.triggers), indexes: list.clone(s.indexes) }
+
+// A schema with one more index, replacing any of that name.
+fn schema_with_index(s: Schema, x: IndexDef) -> Schema
+    Schema { tables: list.clone(s.tables), views: list.clone(s.views),
+             triggers: list.clone(s.triggers), indexes: list.push(indexes_without(s.indexes, x.name), x) }
+
+// A schema with one more trigger, replacing any of that name.
+fn schema_with_trigger(s: Schema, x: sqlast.Trigger) -> Schema
+    Schema { tables: list.clone(s.tables), views: list.clone(s.views),
+             triggers: list.push(triggers_without(s.triggers, x.name), x), indexes: list.clone(s.indexes) }
+
+// A schema with this table gone.
+fn schema_without_table(s: Schema, name: Str) -> Schema
+    Schema { tables: tables_without(s.tables, name), views: list.clone(s.views),
+             triggers: list.clone(s.triggers), indexes: list.clone(s.indexes) }
+
+// A schema with this view gone.
+fn schema_without_view(s: Schema, name: Str) -> Schema
+    Schema { tables: list.clone(s.tables), views: views_without(s.views, name),
+             triggers: list.clone(s.triggers), indexes: list.clone(s.indexes) }
+
+// A schema with this index gone.
+fn schema_without_index(s: Schema, name: Str) -> Schema
+    Schema { tables: list.clone(s.tables), views: list.clone(s.views),
+             triggers: list.clone(s.triggers), indexes: indexes_without(s.indexes, name) }
+
+// A schema with this trigger gone.
+fn schema_without_trigger(s: Schema, name: Str) -> Schema
+    Schema { tables: list.clone(s.tables), views: list.clone(s.views),
+             triggers: triggers_without(s.triggers, name), indexes: list.clone(s.indexes) }
+
+// One ALTER TABLE action over one table.
+// True when the table carries a column of this name.  An ALTER that
+// names a column has to be checked against the catalog before it runs:
+// a rename or a drop that quietly renames or drops nothing is a
+// statement the host reads back as done.
+fn has_column_named(columns: [sqlast.ColDef], name: Str) -> Bool
+    var hit = false
+    for c in columns
+        if c.name == name
+            hit = true
+    hit
+
+fn alter_table(t: TableDef, action: sqlast.AlterAction) -> Result<TableDef, sqlast.SqlError>
+    if action_is_rename_table(action)
+        let fresh = table_fresh_name(action)
+        let t2 = TableDef { name: fresh, columns: list.clone(t.columns), checks: list.clone(t.checks),
+                            foreign_keys: list.clone(t.foreign_keys), root_page: t.root_page,
+                            next_rowid: t.next_rowid, auto_increment_high: t.auto_increment_high }
+        Ok(t2)
+    else if action_is_add(action)
+        let col = action_column(action)
+        let t2 = TableDef { name: t.name, columns: list.push(list.clone(t.columns), col),
+                            checks: list.clone(t.checks), foreign_keys: list.clone(t.foreign_keys),
+                            root_page: t.root_page, next_rowid: t.next_rowid,
+                            auto_increment_high: t.auto_increment_high }
+        Ok(t2)
+    else if action_is_rename(action)
+        let pair = action_names(action)
+        let (old, fresh) = pair
+        if not has_column_named(t.columns, old)
+            return Err(SeNoSuchColumn(table: t.name, column: old))
+        var cols: [sqlast.ColDef] = []
+        for c in t.columns
+            if c.name == old
+                let renamed = ColDef { name: fresh, ty: c.ty, not_null: c.not_null, unique: c.unique,
+                                              primary_key: c.primary_key, auto_increment: c.auto_increment,
+                                              default_value: c.default_value, check: c.check }
+                cols = list.push(cols, renamed)
+            else
+                cols = list.push(cols, c)
+        let t2 = TableDef { name: t.name, columns: cols, checks: list.clone(t.checks),
+                            foreign_keys: list.clone(t.foreign_keys), root_page: t.root_page,
+                            next_rowid: t.next_rowid, auto_increment_high: t.auto_increment_high }
+        Ok(t2)
+    else
+        let gone = action_column_name(action)
+        if not has_column_named(t.columns, gone)
+            return Err(SeNoSuchColumn(table: t.name, column: gone))
+        var cols: [sqlast.ColDef] = []
+        for c in t.columns
+            if c.name != gone
+                cols = list.push(cols, c)
+        let t2 = TableDef { name: t.name, columns: cols, checks: list.clone(t.checks),
+                            foreign_keys: list.clone(t.foreign_keys), root_page: t.root_page,
+                            next_rowid: t.next_rowid, auto_increment_high: t.auto_increment_high }
+        Ok(t2)
+
+fn action_is_add(action: sqlast.AlterAction) -> Bool
+    match action
+        AaAddColumn(_) => true
+        _              => false
+
+fn action_is_rename(action: sqlast.AlterAction) -> Bool
+    match action
+        AaRenameColumn(_, _) => true
+        _                    => false
+
+fn action_is_rename_table(action: sqlast.AlterAction) -> Bool
+    match action
+        AaRenameTable(_) => true
+        _                => false
+
+// The new name a RENAME TO carries.
+fn table_fresh_name(action: sqlast.AlterAction) -> Str
+    match action
+        AaRenameTable(new_name) => new_name
+        // cov: skip — table_fresh_name is called only for a renamed table
+        _                       => ""
+
+// The column an ADD COLUMN carries.  Only called for that arm, so the
+// other arms answer a default rather than refusing.
+fn action_column(action: sqlast.AlterAction) -> sqlast.ColDef
+    match action
+        AaAddColumn(c)       => c
+        // cov: skip — action_column is called only for ADD COLUMN
+        AaRenameColumn(o, n) =>
+            ColDef { name: n, ty: CtText, not_null: false, unique: false, primary_key: false,
+                            auto_increment: false, default_value: None, check: None }
+        // cov: skip — action_column is called only for ADD COLUMN
+        _                    =>
+            ColDef { name: "", ty: CtText, not_null: false, unique: false, primary_key: false,
+                            auto_increment: false, default_value: None, check: None }
+
+// The two names a RENAME COLUMN carries.
+fn action_names(action: sqlast.AlterAction) -> (Str, Str)
+    match action
+        AaRenameColumn(o, n) => (o, n)
+        // cov: skip — action_names is called only for a renamed column
+        _                    => ("", "")
+
+// The column an ALTER drops.
+fn action_column_name(action: sqlast.AlterAction) -> Str
+    match action
+        AaDropColumn(name) => name
+        // cov: skip — action_column_name is called only for a dropped column
+        _                  => ""
+
+// The page the host will root a new table at, which this engine does
+// not ask for: the statement runs without a page and the host decides
+// where the tree goes once it reads the schema back.
+// The tables and views a plan reads must exist, which is the check
+// `prepare` makes so that a step never has to.
+fn check_tables(e: Engine, plan: sqlplan.Plan) -> ?sqlast.SqlError
+    for name in sqlplan.tables_of(plan)
+        if not named_source(e.schema, name)
+            return Some(SeNoSuchTable(name: name))
+    None
+
+// True when a FROM clause can reach this name as a table or a view.
+fn named_source(s: Schema, name: Str) -> Bool
+    match schema_table(s, name)
+        Some(_) => true
+        None    =>
+            match view_of(s, name)
+                Some(_) => true
+                None    => false
+
+// Each name an expression uses has to be one the row carries.
+//
+// `prepare` promises the errors that need no data, and an unknown
+// column is one of them: the plan and the schema answer it without a
+// single row.  The names are the ones the runtime resolves against, so
+// a column accepted here is a column `eval_column` finds.
+fn check_names(names: [Str], exprs: [sqlast.Expr]) -> ?sqlast.SqlError
+    for x in exprs
+        for c in sqlast.columns_of(x)
+            match column_index(names, c)
+                None    =>
+                    return Some(SeNoSuchColumn(table: "", column: c))
+                Some(_) => ()
+    None
+
+// The expression one select-list item stands for.
+fn item_expr(item: sqlast.SelItem) -> sqlast.Expr
+    match item
+        SiColumn(name)            => ExColumn(name: name)
+        SiExpr(value)             => value
+        SiAgg(call)               => ExAgg(call: call)
+        SiAliased(inner, as_name) => item_expr(inner)
+
+// The expressions a list of select-list items stands for.
+fn item_exprs(items: [sqlast.SelItem]) -> [sqlast.Expr]
+    var out: [sqlast.Expr] = list.map(items, it => item_expr(it))
+    out
+
+// The key expressions of a list of ORDER BY terms.
+fn order_keys(terms: [sqlast.OrderTerm]) -> [sqlast.Expr]
+    var out: [sqlast.Expr] = list.map(terms, t => t.key)
+    out
+
+// A node checked against the names its input rows carry, and its input
+// checked the same way.
+fn check_over(e: Engine, input: sqlplan.Plan, exprs: [sqlast.Expr]) -> ?sqlast.SqlError
+    match check_columns(e, input)
+        Some(x) => Some(x)
+        None    => check_names(input_names(input, e, []), exprs)
+
+// A join chain: each ON predicate over the names gathered so far.
+fn check_join(e: Engine, left: sqlplan.Plan, joins: [sqlplan.JoinStep]) -> ?sqlast.SqlError
+    match check_columns(e, left)
+        Some(x) => Some(x)
+        None    =>
+            var names = input_names(left, e, [])
+            for j in joins
+                if let Some(x) = check_columns(e, j.right)
+                    return Some(x)
+                let right_names = input_names(j.right, e, [])
+                let combined = list.concat(names, right_names)
+                if let Some(x) = check_names(combined, [j.on])
+                    return Some(x)
+                names = combined[:]
+            None
+
+// Every column a plan names, checked against the plan's own inputs.
+//
+// A window or a row source written out by the query names no column
+// this pass can resolve, and the engine refuses a window before it
+// reads anything, so both are left to the step that runs them.
+fn check_columns(e: Engine, p: sqlplan.Plan) -> ?sqlast.SqlError
+    match p
+        PScan(table, as_name)                      => None
+        PValues(rows)                              => None
+        PWindow(input, calls)                      => check_columns(e, input)
+        PSubquery(inner, as_name)                  => check_columns(e, inner)
+        PDistinct(input)                           => check_columns(e, input)
+        PLimit(input, limit, offset)               => check_columns(e, input)
+        PRecursive(anchor, body, name)             => check_columns(e, anchor)
+        PJoin(left, joins)                         => check_join(e, left, joins)
+        PFilter(input, predicate)                  => check_over(e, input, [predicate])
+        PSort(input, order_by)                     => check_over(e, input, order_keys(order_by))
+        PProject(input, items)                     => check_over(e, input, item_exprs(items))
+        PSetOp(left, op, all, right)               =>
+            match check_columns(e, left)
+                Some(x) => Some(x)
+                None    => check_columns(e, right)
+        PAggregate(input, group_by, items, having) =>
+            match check_columns(e, input)
+                Some(x) => Some(x)
+                None    =>
+                    let names = input_names(input, e, [])
+                    var reading: [sqlast.Expr] = list.map(group_by, g => ExColumn(name: g))
+                    let more = list.concat(reading, item_exprs(items))
+                    match check_names(names, more)
+                        Some(x) => Some(x)
+                        None    =>
+                            match having
+                                None    => None
+                                Some(h) =>
+                                    let out_names = input_names(p, e, [])
+                                    let both = list.concat(names, out_names)
+                                    check_names(both, [h])
+
+// True when this INSERT draws its rows from a SELECT rather than from
+// its own VALUES list.
+fn insert_from_select(ins: sqlast.Insert) -> Bool
+    match ins.source
+        Some(_) => true
+        None    => false
+
+// True when this INSERT carries an upsert tail.
+fn insert_upserts(ins: sqlast.Insert) -> Bool
+    match ins.upsert
+        Some(_) => true
+        None    => false
+
+// A wait state put in the token stream for a `now` call the host's
+// snapshot does not cover: it parses as a NULL literal, which is what
+// an empty snapshot means.
+fn null_token(offset: Int) -> sqltok.Token
+    Token { kind: TkKeyword, text: "NULL", offset: offset }
+
+// The text a `now` call stands for, empty when the snapshot has none.
+fn now_text(which: Str, now: NowSnapshot) -> Str
+    if which == "DATE"
+        now.date
+    else if which == "TIME"
+        now.time_of_day
+    else
+        now.datetime
+
+// The `DATE('now')` family rewritten to the literals the host's
+// snapshot renders them to.  A call with a modifier, or one whose
+// argument is a column, is left alone.
+fn rewrite_now(toks: [sqltok.Token], now: NowSnapshot) -> [sqltok.Token]
+    var out: [sqltok.Token] = []
+    let n = list.len(toks)
+    // The tokens of a recognised call after its first are passed over.
+    var skip = 0
+    for i in 0..n
+        if skip > 0
+            skip = skip - 1
+        else if i + 3 < n and date_call_at(toks, i)
+            let text = now_text(toks[i].text, now)
+            if str.len(text) == 0
+                out = list.push(out, null_token(offset: toks[i].offset))
+            else
+                out = list.push(out, Token { kind: TkStr, text: text, offset: toks[i].offset })
+            skip = 3
+        else
+            out = list.push(out, toks[i])
+    out
+
+// True when the four tokens at `i` are exactly `DATE ( 'now' )`, one
+// of TIME, DATE and DATETIME.
+fn date_call_at(toks: [sqltok.Token], i: Int) -> Bool
+    let word = str.upper(toks[i].text)
+    if word != "DATE" and word != "TIME" and word != "DATETIME"
+        return false
+    if toks[i].kind != TkKeyword
+        return false
+    if toks[i + 1].text != "(" or toks[i + 1].kind != TkPunct
+        return false
+    if toks[i + 2].kind != TkStr or str.lower(toks[i + 2].text) != "now"
+        return false
+    toks[i + 3].text == ")" and toks[i + 3].kind == TkPunct
+
+// True when this statement walks a plan and produces rows.
+fn is_select_stmt(stmt: sqlast.Stmt) -> Bool
+    match stmt
+        StSelect(_) => true
+        _           => false
+
+fn is_explain_stmt(stmt: sqlast.Stmt) -> Bool
+    match stmt
+        StExplain(_, _) => true
+        _               => false
+
+fn is_insert_stmt(stmt: sqlast.Stmt) -> Bool
+    match stmt
+        StInsert(_) => true
+        _           => false
+
+fn is_delete_stmt(stmt: sqlast.Stmt) -> Bool
+    match stmt
+        StDelete(_, _, _) => true
+        _                 => false
+
+fn is_ddl_stmt(stmt: sqlast.Stmt) -> Bool
+    match stmt
+        StCreateTable(_, _, _, _, _) => true
+        StDropTable(_, _)            => true
+        StAlterTable(_, _)           => true
+        StCreateIndex(_, _, _, _, _) => true
+        StDropIndex(_, _)            => true
+        StCreateView(_, _)           => true
+        StDropView(_, _)             => true
+        StCreateTrigger(_)           => true
+        StDropTrigger(_, _)          => true
+        _                            => false
+
+// True for the statements this engine only records a position for:
+// the transaction verbs and PRAGMA, whose meaning is the host's.
+fn is_noop_stmt(stmt: sqlast.Stmt) -> Bool
+    match stmt
+        StBegin         => true
+        StCommit        => true
+        StRollback      => true
+        StSavepoint(_)  => true
+        StRelease(_)    => true
+        StRollbackTo(_) => true
+        StPragma(_, _)  => true
+        _               => false
+
+// True when this conflict action is the default one.
+fn conflict_aborts(action: sqlast.ConflictAction) -> Bool
+    match action
+        CaAbort => true
+        _       => false
+
+// True when one schema holds a trigger for this table, which this
+// engine records but does not fire.
+fn has_trigger_for(s: Schema, table: Str) -> Bool
+    var out = false
+    for x in s.triggers
+        if x.table == table
+            out = true
+    out
+
+// True when one schema holds an index of this name.
+fn has_index(s: Schema, name: Str) -> Bool
+    var out = false
+    for x in s.indexes
+        if x.name == name
+            out = true
+    out
+
+// True when one schema holds a trigger of this name.
+fn has_trigger(s: Schema, name: Str) -> Bool
+    var out = false
+    for x in s.triggers
+        if x.name == name
+            out = true
+    out
+
+// The table of this name in the engine's schema as it stands now,
+// which is the one carrying the next rowid.
+fn table_after(e: Engine, name: Str, fallback: TableDef) -> TableDef
+    match schema_table(e.schema, name)
+        Some(t) => t
+        // cov: skip — no DDL runs between the write and this read of the schema
+        None    => fallback
+
+// The engine after a write that changed no rowid.
+fn settle_tree(e: Engine, t: TableDef, tree: btree.Tree) -> Engine
+    let t2 = TableDef { name: t.name, columns: list.clone(t.columns), checks: list.clone(t.checks),
+                        foreign_keys: list.clone(t.foreign_keys), root_page: tree.root,
+                        next_rowid: t.next_rowid, auto_increment_high: t.auto_increment_high }
+    with_schema_kept(e, schema_with_table(e.schema, t2))
+
+// The value lists one INSERT writes: its own rows, or one empty row
+// for DEFAULT VALUES, which gives every column its default.
+fn insert_exprs(ins: sqlast.Insert) -> [[sqlast.Expr]]
+    if ins.default_values
+        [[]]
+    else
+        ins.rows[:]
+
+// The rowid one INSERT row will take, recomputed where the key is
+// needed because a parked cursor cannot carry it.  The row's values
+// are literals, so a second evaluation of them agrees with the first.
+fn row_key_of(t: TableDef, ins: sqlast.Insert, exprs: [sqlast.Expr]) -> Int
+    match insert_cells(t, ins, exprs)
+        Ok(cells) => insert_key(t, cells)
+        // cov: skip — the row was evaluated once to reach the write, so a second pass agrees
+        Err(_)    => t.next_rowid
+
+// The width every row of an INSERT must have, and the name of any
+// column it names that the table does not have.
+fn insert_arity(t: TableDef, ins: sqlast.Insert) -> ?sqlast.SqlError
+    let names = col_names(t.columns)
+    for c in ins.columns
+        match column_index(names, c)
+            None    =>
+                return Some(SeNoSuchColumn(table: t.name, column: c))
+            Some(_) => ()
+    let width = if list.len(ins.columns) > 0
+        list.len(ins.columns)
+    else
+        list.len(t.columns)
+    for r in ins.rows
+        if list.len(r) != width
+            return Some(SeArity(expected: width, got: list.len(r)))
+    None
+
+// A prepared read: the plan and the names its rows carry.
+fn prepare_select(e: Engine,
+                  select: sqlast.Select) -> Result<(sqlplan.Plan, [Str]), sqlast.SqlError>
+    let p = sqlplan.lower(select)
+    match check_tables(e, p)
+        Some(x) => Err(x)
+        None    =>
+            match check_columns(e, p)
+                Some(x) => Err(x)
+                None    => Ok((p, sqlplan.output_columns(p, schema_entries(e.schema))))
+
+// The forms of INSERT this engine runs: literal rows, the default
+// conflict action, no RETURNING, into a table whose tree exists.
+fn prepare_insert(e: Engine, ins: sqlast.Insert) -> Result<(sqlplan.Plan, [Str]), sqlast.SqlError>
+    if list.len(ins.returning) > 0
+        return Err(SeUnsupported(feature: "RETURNING", offset: 0))
+    if insert_from_select(ins)
+        return Err(SeUnsupported(feature: "INSERT ... SELECT", offset: 0))
+    if insert_upserts(ins)
+        return Err(SeUnsupported(feature: "an upsert clause", offset: 0))
+    if not conflict_aborts(ins.conflict)
+        return Err(SeUnsupported(feature: "a conflict action other than ABORT", offset: 0))
+    match schema_table(e.schema, ins.table)
+        None    => Err(SeNoSuchTable(name: ins.table))
+        Some(t) =>
+            if t.root_page <= 0
+                return Err(SeUnsupported(feature: "a write to a table whose tree has no root page", offset: 0))
+            if has_trigger_for(e.schema, ins.table)
+                return Err(SeUnsupported(feature: "a write to a table with a trigger", offset: 0))
+            match insert_arity(t, ins)
+                Some(x) => Err(x)
+                None    => Ok((PValues(rows: []), []))
+
+// The forms of DELETE this engine runs.  The WHERE clause is checked
+// as it is evaluated, because a name not in the table is a fault a
+// row answers.
+fn prepare_delete(e: Engine, table: Str, where_clause: ?sqlast.Expr,
+                  returning: [sqlast.SelItem]) -> Result<(sqlplan.Plan, [Str]), sqlast.SqlError>
+    if list.len(returning) > 0
+        return Err(SeUnsupported(feature: "DELETE ... RETURNING", offset: 0))
+    match schema_table(e.schema, table)
+        None    => Err(SeNoSuchTable(name: table))
+        Some(t) =>
+            if t.root_page <= 0
+                return Err(SeUnsupported(feature: "a write to a table whose tree has no root page", offset: 0))
+            if has_trigger_for(e.schema, table)
+                return Err(SeUnsupported(feature: "a write to a table with a trigger", offset: 0))
+            Ok((PValues(rows: []), []))
+
+// The plan and the column names one statement prepares to.
+fn prepare_stmt(e: Engine, stmt: sqlast.Stmt) -> Result<(sqlplan.Plan, [Str]), sqlast.SqlError>
+    match stmt
+        StSelect(select)                         => prepare_select(e, select)
+        StExplain(inner, analyze)                => prepare_select(e, inner)
+        StInsert(ins)                            => prepare_insert(e, ins)
+        StDelete(table, where_clause, returning) => prepare_delete(e, table, where_clause, returning)
+        StUpdate(_, _, _, _)                     => Err(SeUnsupported(feature: "UPDATE", offset: 0))
+        StAnalyze(_)                             => Err(SeUnsupported(feature: "ANALYZE", offset: 0))
+        _                                        => Ok((PValues(rows: []), []))
+
+// One row of a SELECT per step, re-walking the plan from the top each
+// time.  The walk has no writes in it, so it repeats itself exactly,
+// and the page cache is what keeps the repeat from rereading.
+fn select_advance(e: Engine, st: Statement) -> Advance
+    match run_plan(st.plan, e, [])
+        WaFail(err)     => sr_error(e, st, err)
+        WaNeed(page_id) =>
+            Advance { engine: with_awaiting(e, page_id), statement: st,
+                      result: SrPage(request: PrNeedPage(page_id: page_id)) }
+        WaRows(rows)    =>
+            if st.affected >= list.len(rows)
+                sr_done(e, st)
+            else
+                let row = rows[st.affected]
+                Advance { engine: e, statement: with_affected(st, st.affected + 1),
+                          result: SrRow(row: row[:]) }
+
+// `EXPLAIN` answers its plan a line at a time, which is the shape a
+// SELECT answers its rows in.
+fn explain_advance(e: Engine, st: Statement) -> Advance
+    match st.stmt
+        StExplain(inner, analyze) =>
+            match explain_lines(inner)
+                // cov: skip — explain_lines renders a plan, and a render cannot fail
+                Err(x)    => sr_error(e, st, x)
+                Ok(lines) =>
+                    if st.affected >= list.len(lines)
+                        sr_done(e, st)
+                    else
+                        let row = [btcell.of_str(lines[st.affected])]
+                        Advance { engine: e, statement: with_affected(st, st.affected + 1),
+                                  result: SrRow(row: row) }
+        // cov: skip — explain_advance is called only for an EXPLAIN statement
+        _                         => sr_error(e, st, SeProtocol(detail: "an EXPLAIN step without an EXPLAIN statement"))
+
+// The lines one `EXPLAIN` prints, or the fault that stops it.
+fn explain_lines(inner: sqlast.Select) -> Result<[Str], sqlast.SqlError>
+    let text = sqlplan.explain(sqlplan.lower(inner))
+    Ok(str.lines(text))
+
+// The rows of an INSERT, one cursor at a time, resuming at the row
+// `affected` names: a row's values are literals, so the row a restart
+// starts on is the one that was in flight and no other.
+fn insert_rows(e: Engine, st: Statement, t: TableDef, ins: sqlast.Insert) -> Advance
+    let exprs = insert_exprs(ins)
+    var e2 = e
+    var st2 = st
+    var tbl = t
+    var going = true
+    var out = sr_done(e, st)
+    while going
+        if list.len(st2.cursors) > 0
+            match drive_write(e2, st2, st2.cursors[0])
+                WoAnswer(a)          =>
+                    out = a
+                    going = false
+                WoFail(err, e3, st3) =>
+                    out = sr_error(e3, st3, err)
+                    going = false
+                // cov: skip — drive_write overwrites its starting WoNext on every path
+                WoNext(e3, st3)      =>
+                    e2 = e3
+                    st2 = st3
+                WoDone(e3, tree, n)  =>
+                    e2 = settle(e3, tbl, tree, row_key_of(tbl, ins, exprs[st2.affected]))
+                    st2 = with_affected(set_cursors(st2, [], st2.affected + 1), st2.affected + 1)
+                    tbl = table_after(e2, tbl.name, tbl)
+        else if st2.affected >= list.len(exprs)
+            out = sr_done(e2, st2)
+            going = false
+        else
+            match begin_row(tbl, ins, exprs[st2.affected])
+                Err(err) =>
+                    out = sr_error(e2, st2, err)
+                    going = false
+                Ok(pair) =>
+                    let (cur, key) = pair
+                    st2 = set_cursors(st2, [cur], st2.affected)
+    out
+
+// The rows an INSERT changed, one per step, with the scan redone each
+// step: a row that is gone cannot match again, so the walk converges.
+fn delete_rows(e: Engine, st: Statement, t: TableDef, where_clause: ?sqlast.Expr) -> Advance
+    var e2 = e
+    var st2 = st
+    var tbl = t
+    var going = true
+    var out = sr_done(e, st)
+    while going
+        if list.len(st2.cursors) > 0
+            match drive_write(e2, st2, st2.cursors[0])
+                WoAnswer(a)          =>
+                    out = a
+                    going = false
+                // cov: skip — a page the delete write would fault on has already failed the scan
+                WoFail(err, e3, st3) =>
+                    out = sr_error(e3, st3, err)
+                    going = false
+                // cov: skip — drive_write overwrites its starting WoNext on every path
+                WoNext(e3, st3)      =>
+                    e2 = e3
+                    st2 = st3
+                WoDone(e3, tree, n)  =>
+                    e2 = settle_tree(e3, tbl, tree)
+                    if n > 0
+                        st2 = with_affected(set_cursors(st2, [], st2.affected), st2.affected + 1)
+                        tbl = table_after(e2, tbl.name, tbl)
+                    // cov: skip — a delete writes the row its scan just found, so the count is never zero
+                    else
+                        out = sr_done(e2, st2)
+                        going = false
+        else
+            match scan_keyed(tbl.root_page, e2)
+                KeFail(err)        =>
+                    out = sr_error(e2, st2, err)
+                    going = false
+                KeNeed(page_id)    =>
+                    out = Advance { engine: with_awaiting(e2, page_id), statement: st2,
+                                    result: SrPage(request: PrNeedPage(page_id: page_id)) }
+                    going = false
+                KeRows(keys, rows) =>
+                    match first_matching(rows, where_clause, col_names(tbl.columns))
+                        Err(err)  =>
+                            out = sr_error(e2, st2, err)
+                            going = false
+                        Ok(found) =>
+                            match found
+                                None       =>
+                                    out = sr_done(e2, st2)
+                                    going = false
+                                Some(slot) =>
+                                    let cur = btree.delete(btree.open(tbl.root_page, 0, 1), keys[slot])
+                                    st2 = set_cursors(st2, [cur], st2.affected)
+    out
+
+// One DELETE step.
+fn delete_advance(e: Engine, st: Statement) -> Advance
+    match st.stmt
+        StDelete(table, where_clause, returning) =>
+            match schema_table(e.schema, table)
+                None    => sr_error(e, st, SeNoSuchTable(name: table))
+                Some(t) => delete_rows(e, st, t, where_clause)
+        // cov: skip — delete_advance is called only for a DELETE statement
+        _                                        => sr_error(e, st, SeProtocol(detail: "a DELETE step without a DELETE statement"))
+
+// One DDL step: answered from the schema the host handed in, reading
+// no page and writing none.
+fn ddl_advance(e: Engine, st: Statement) -> Advance
+    match st.stmt
+        StCreateTable(name, columns, checks, foreign_keys, if_not_exists) =>
+            create_table_step(e, st, name, columns, checks, foreign_keys, if_not_exists)
+        StDropTable(name, if_exists)                                      => drop_table_step(e, st, name, if_exists)
+        StAlterTable(name, action)                                        => alter_step(e, st, name, action)
+        StCreateIndex(name, table, columns, descending, unique)           =>
+            create_index_step(e, st, name, table, columns, descending, unique)
+        StDropIndex(name, if_exists)                                      => drop_index_step(e, st, name, if_exists)
+        StCreateView(name, body)                                          => create_view_step(e, st, name, body)
+        StDropView(name, if_exists)                                       => drop_view_step(e, st, name, if_exists)
+        StCreateTrigger(trigger)                                          => create_trigger_step(e, st, trigger)
+        StDropTrigger(name, if_exists)                                    => drop_trigger_step(e, st, name, if_exists)
+        // cov: skip — ddl_advance is called only for a DDL statement
+        _                                                                 => sr_error(e, st, SeProtocol(detail: "a DDL step without a DDL statement"))
+
+// A new table, at no page: the host allocates the tree's root once it
+// has read the schema back, which is what keeps a CREATE TABLE from
+// being a write.
+fn create_table_step(e: Engine, st: Statement, name: Str, columns: [sqlast.ColDef],
+                     checks: [sqlast.Expr], foreign_keys: [sqlast.ForeignKey],
+                     if_not_exists: Bool) -> Advance
+    match schema_table(e.schema, name)
+        Some(_) =>
+            if if_not_exists
+                sr_done(e, st)
+            else
+                sr_error(e, st, SeConstraint(constraint: "CREATE TABLE",
+                                             detail: "a table called " + name + " is already there"))
+        None    =>
+            let t = TableDef { name: name, columns: columns, checks: checks,
+                               foreign_keys: foreign_keys, root_page: 0, next_rowid: 1,
+                               auto_increment_high: 0 }
+            sr_done(with_schema_kept(e, schema_with_table(e.schema, t)), st)
+
+fn drop_table_step(e: Engine, st: Statement, name: Str, if_exists: Bool) -> Advance
+    match schema_table(e.schema, name)
+        Some(_) => sr_done(with_schema_kept(e, schema_without_table(e.schema, name)), st)
+        None    =>
+            if if_exists
+                sr_done(e, st)
+            else
+                sr_error(e, st, SeNoSuchTable(name: name))
+
+fn alter_step(e: Engine, st: Statement, name: Str, action: sqlast.AlterAction) -> Advance
+    match schema_table(e.schema, name)
+        None    => sr_error(e, st, SeNoSuchTable(name: name))
+        Some(t) =>
+            match alter_table(t, action)
+                Err(x) => sr_error(e, st, x)
+                Ok(t2) =>
+                    let s2 = schema_with_table(schema_without_table(e.schema, t.name), t2)
+                    sr_done(with_schema_kept(e, s2), st)
+
+fn create_index_step(e: Engine, st: Statement, name: Str, table: Str, columns: [Str],
+                     descending: [Bool], unique: Bool) -> Advance
+    match schema_table(e.schema, table)
+        None    => sr_error(e, st, SeNoSuchTable(name: table))
+        Some(_) =>
+            let ix = IndexDef { name: name, table: table, columns: list.clone(columns),
+                                descending: list.clone(descending), unique: unique }
+            sr_done(with_schema_kept(e, schema_with_index(e.schema, ix)), st)
+
+fn drop_index_step(e: Engine, st: Statement, name: Str, if_exists: Bool) -> Advance
+    if has_index(e.schema, name)
+        sr_done(with_schema_kept(e, schema_without_index(e.schema, name)), st)
+    else if if_exists
+        sr_done(e, st)
+    else
+        sr_error(e, st, SeConstraint(constraint: "DROP INDEX",
+                                     detail: "there is no index called " + name))
+
+fn create_view_step(e: Engine, st: Statement, name: Str, body: sqlast.Select) -> Advance
+    match schema_table(e.schema, name)
+        Some(_) => sr_error(e, st, SeConstraint(constraint: "CREATE VIEW",
+                                                detail: name + " is already a table"))
+        None    =>
+            let v = ViewDef { name: name, body: body }
+            sr_done(with_schema_kept(e, schema_with_view(e.schema, v)), st)
+
+fn drop_view_step(e: Engine, st: Statement, name: Str, if_exists: Bool) -> Advance
+    match view_of(e.schema, name)
+        Some(_) => sr_done(with_schema_kept(e, schema_without_view(e.schema, name)), st)
+        None    =>
+            if if_exists
+                sr_done(e, st)
+            else
+                sr_error(e, st, SeConstraint(constraint: "DROP VIEW",
+                                             detail: "there is no view called " + name))
+
+fn create_trigger_step(e: Engine, st: Statement, trigger: sqlast.Trigger) -> Advance
+    if not named_source(e.schema, trigger.table)
+        sr_error(e, st, SeNoSuchTable(name: trigger.table))
+    else
+        sr_done(with_schema_kept(e, schema_with_trigger(e.schema, trigger)), st)
+
+fn drop_trigger_step(e: Engine, st: Statement, name: Str, if_exists: Bool) -> Advance
+    if has_trigger(e.schema, name)
+        sr_done(with_schema_kept(e, schema_without_trigger(e.schema, name)), st)
+    else if if_exists
+        sr_done(e, st)
+    else
+        sr_error(e, st, SeConstraint(constraint: "DROP TRIGGER",
+                                     detail: "there is no trigger called " + name))
+
+// One step of a statement that has not failed yet.
+fn advance_ready(e: Engine, st: Statement) -> Advance
+    if is_select_stmt(st.stmt)
+        select_advance(e, st)
+    else if is_explain_stmt(st.stmt)
+        explain_advance(e, st)
+    else if is_insert_stmt(st.stmt)
+        match st.stmt
+            StInsert(ins) =>
+                match schema_table(e.schema, ins.table)
+                    None    => sr_error(e, st, SeNoSuchTable(name: ins.table))
+                    Some(t) => insert_rows(e, st, t, ins)
+            // cov: skip — advance_ready enters this match only when is_insert_stmt holds
+            _             => sr_error(e, st, SeProtocol(detail: "an INSERT step without an INSERT statement"))
+    else if is_delete_stmt(st.stmt)
+        delete_advance(e, st)
+    else if is_ddl_stmt(st.stmt)
+        ddl_advance(e, st)
+    else if is_noop_stmt(st.stmt)
+        sr_done(e, st)
+    else
+        sr_error(e, st, SeUnsupported(feature: "this statement", offset: 0))
+
 // What the engine knows about the tables it can reach.
 //
 // Handed in at `open` rather than read: reading it is a page walk, and
@@ -90,15 +2845,30 @@ pub struct IndexDef
 
 // An empty schema.
 pub fn schema_new() -> Schema
-    todo("sql-engine-nv.sqlengine.schema_new")
+    Schema { tables: [], views: [], triggers: [], indexes: [] }
 
 // The schema with this table in it, replacing any table of that name.
 pub fn schema_with_table(s: Schema, t: TableDef) -> Schema
-    todo("sql-engine-nv.sqlengine.schema_with_table")
+    var out: [TableDef] = []
+    var found = false
+    for x in s.tables
+        if x.name == t.name
+            out = list.push(out, t)
+            found = true
+        else
+            out = list.push(out, x)
+    if not found
+        out = list.push(out, t)
+    Schema { tables: out, views: list.clone(s.views), triggers: list.clone(s.triggers),
+             indexes: list.clone(s.indexes) }
 
 // The table of this name, or `None`.
 pub fn schema_table(s: Schema, name: Str) -> ?TableDef
-    todo("sql-engine-nv.sqlengine.schema_table")
+    var out: ?TableDef = None
+    for t in s.tables
+        if t.name == name
+            out = Some(t)
+    out
 
 // The engine: a schema, and whatever a statement in flight is holding.
 //
@@ -131,14 +2901,15 @@ pub struct FedPage
 //         Err(x) => println(x.message())
 // ```
 pub fn open(schema: Schema) -> Engine
-    todo("sql-engine-nv.sqlengine.open")
+    Engine { schema: schema, fed: [], awaiting_page: 0 }
 
 // The engine's current schema.
 //
 // A DDL statement changes it, so a host that persists the catalog
 // reads this after each `SrDone` rather than keeping its own copy.
 pub fn schema_of(e: Engine) -> Schema
-    todo("sql-engine-nv.sqlengine.schema_of")
+    Schema { tables: list.clone(e.schema.tables), views: list.clone(e.schema.views),
+             triggers: list.clone(e.schema.triggers), indexes: list.clone(e.schema.indexes) }
 
 // A prepared statement: parsed, checked against the schema, planned.
 //
@@ -165,14 +2936,19 @@ pub struct Statement
 // unsupported form.  Everything that needs a row — a constraint, a
 // type, a division by zero — arrives from `step` instead.
 pub fn prepare(e: Engine, sql: Str) -> Result<Statement, sqlast.SqlError>
-    todo("sql-engine-nv.sqlengine.prepare")
+    let parsed = sqlast.parse(sql)
+    if list.len(parsed.errors) > 0
+        return Err(parsed.errors[0])
+    let (plan, names) = prepare_stmt(e, parsed.stmt)!
+    Ok(Statement { stmt: parsed.stmt, plan: plan, columns: names, affected: 0,
+                   cursors: [], failed: None })
 
 // The column names a prepared statement's rows will carry.
 //
 // Available before the first `step`, because a caller that has to draw
 // a header cannot wait for a row that may never come.
 pub fn columns(st: Statement) -> [Str]
-    todo("sql-engine-nv.sqlengine.columns")
+    list.clone(st.columns)
 
 // What one `step` did.
 pub enum StepResult
@@ -219,7 +2995,9 @@ pub struct Advance
 //                 SrError(x) => println(x.message())
 // ```
 pub fn step(e: Engine, st: Statement) -> Advance
-    todo("sql-engine-nv.sqlengine.step")
+    match st.failed
+        Some(x) => Advance { engine: e, statement: st, result: SrError(err: x) }
+        None    => advance_ready(e, st)
 
 // Hand back a page the engine asked for.
 //
@@ -227,30 +3005,42 @@ pub fn step(e: Engine, st: Statement) -> Advance
 // the engine has not asked for yet — a prefetch — and the engine will
 // use it when it gets there; a page it will never want is dropped.
 pub fn feed_page(e: Engine, page_id: Int, bytes: [Int]) -> Engine
-    todo("sql-engine-nv.sqlengine.feed_page")
+    let p = FedPage { page_id: page_id, bytes: list.clone(bytes) }
+    var e2 = Engine { schema: e.schema, fed: list.push(list.clone(e.fed), p),
+                      awaiting_page: e.awaiting_page }
+    if e.awaiting_page == page_id
+        e2 = with_awaiting(e2, 0)
+    e2
 
 // Hand back the id of a page the engine asked to have allocated.
 pub fn feed_alloc(e: Engine, page_id: Int) -> Engine
-    todo("sql-engine-nv.sqlengine.feed_alloc")
+    if e.awaiting_page == 0 - 1
+        with_awaiting(e, 0 - page_id)
+    else
+        e
 
 // The page the engine is waiting for, or `None`.
 pub fn awaiting(e: Engine) -> ?Int
-    todo("sql-engine-nv.sqlengine.awaiting")
+    if e.awaiting_page > 0
+        Some(e.awaiting_page)
+    else
+        None
 
 // Put a statement back to the start, keeping its plan.
 //
 // The point of preparing once and running many times.
 pub fn reset(st: Statement) -> Statement
-    todo("sql-engine-nv.sqlengine.reset")
+    Statement { stmt: st.stmt, plan: st.plan, columns: list.clone(st.columns), affected: 0,
+                cursors: [], failed: None }
 
 // The rows a statement has produced or changed so far.
 pub fn affected(st: Statement) -> Int
-    todo("sql-engine-nv.sqlengine.affected")
+    st.affected
 
 // The plan a statement will run, for `EXPLAIN` and for a tool showing
 // a user why a query is slow.
 pub fn plan_of(st: Statement) -> sqlplan.Plan
-    todo("sql-engine-nv.sqlengine.plan_of")
+    st.plan
 
 // Rewrite the `DATE('now')` family to the literals they render to.
 //
@@ -268,7 +3058,7 @@ pub fn plan_of(st: Statement) -> sqlplan.Plan
 // makes one.  A caller that passes an empty snapshot gets `NULL` from
 // every `now` call, which is a defined answer and not a crash.
 pub fn substitute_now(toks: [sqltok.Token], now: NowSnapshot) -> [sqltok.Token]
-    todo("sql-engine-nv.sqlengine.substitute_now")
+    rewrite_now(toks, now)
 
 // A frozen reading of the host's clock.
 //
@@ -288,7 +3078,7 @@ pub struct NowSnapshot
 // do it.  `columns` names the row's cells in order.
 pub fn evaluate(e: sqlast.Expr, columns: [Str],
                 row: [btcell.Cell]) -> Result<btcell.Cell, sqlast.SqlError>
-    todo("sql-engine-nv.sqlengine.evaluate")
+    eval_expr(e, columns, row)
 
 // Compare two cells by SQL's ordering.
 //
@@ -296,7 +3086,7 @@ pub fn evaluate(e: sqlast.Expr, columns: [Str],
 // then text, then blobs — SQLite's storage-class order, which is
 // `btcell.tag`.  Answers -1, 0 or 1.
 pub fn compare(a: btcell.Cell, b: btcell.Cell) -> Int
-    todo("sql-engine-nv.sqlengine.compare")
+    cell_order(a, b)
 
 // Coerce a cell to a column's declared affinity.
 //
@@ -304,4 +3094,11 @@ pub fn compare(a: btcell.Cell, b: btcell.Cell) -> Int
 // ('7')` into an INTEGER column stores the integer 7.  A value that
 // cannot be coerced is stored as it is, which is also SQLite.
 pub fn apply_affinity(c: btcell.Cell, ty: sqlast.ColType) -> btcell.Cell
-    todo("sql-engine-nv.sqlengine.apply_affinity")
+    if btcell.is_null(c)
+        return btcell.null_cell()
+    match ty
+        CtBlob    => c
+        CtText    => text_affinity(c)
+        CtReal    => real_affinity(c)
+        CtInteger => integer_affinity(c)
+        CtNumeric => number_from_text(c)

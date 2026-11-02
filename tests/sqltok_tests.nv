@@ -1,9 +1,4 @@
 // sqltok_tests.nv — the dialect's tokens, and the two gaps in it.
-//
-// EVERY TEST HERE FAILS TODAY: sql-engine-nv is published as its
-// interface and every body is `todo()`, so the first call in each test
-// panics with `not implemented: sql-engine-nv.sqltok.…`.  The
-// assertions are what the bodies will be measured against.
 
 use std.test
 use std.list

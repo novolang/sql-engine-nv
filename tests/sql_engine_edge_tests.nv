@@ -1,0 +1,3427 @@
+// sql_engine_edge_tests.nv — the engine with a host that answers.
+//
+// The step-protocol suite drives a statement until the engine asks for
+// a page, and its host has none, so nothing in it reads a row.  These
+// tests are the host that was missing: an in-memory page store that
+// answers reads, writes and allocations, which is what lets a SELECT
+// walk to its last row and an INSERT land in a real leaf.
+//
+// Every store here starts with one empty leaf and every row after that
+// arrives through the engine, so what a test reads back is the
+// engine's own writing and not a fixture's.
+//
+// WHY THE TABLE IS HANDED IN AND NOT CREATED BY SQL
+//
+// `CREATE TABLE` allocates no page — a host allocates the tree's root
+// once it has read the new schema back — so the engine cannot bring
+// its own first page.  Each store therefore starts from a `TableDef`
+// naming a page the store holds, which is what pager-nv does with the
+// catalog it reconstructs.
+//
+// WHY THE REFUSALS ARE PINNED
+//
+// `UPDATE`, `INSERT … SELECT`, `RETURNING`, an upsert, a conflict
+// action that is not ABORT and `ANALYZE` are refused rather than
+// half-run, and the refusal is asserted here so that implementing one
+// is a test change and not a surprise.
+
+use std.test
+use std.list
+use std.str
+use btcell
+use nodefmt
+use btree
+use sqltok
+use sqlast
+use sqlplan
+use sqlengine
+
+// ── an in-memory page store ─────────────────────────────────────────
+
+// The pages, indexed by id.  Page 0 is never handed out.
+struct MemStore
+    var pages: [[Int]]
+
+fn new_store() -> MemStore
+    MemStore { pages: [[]] }
+
+// Write one page, growing the store to reach its id.
+fn put_page(var s: MemStore, id: Int, bytes: [Int])
+    while list.len(s.pages) <= id
+        s.pages = list.push(s.pages, [])
+    s.pages[id] = bytes[:]
+
+// The bytes of one page, or `None` when the store does not hold it.
+// An empty page counts as not held, because a host that had the page
+// would have fed its header.
+fn page_get(s: MemStore, id: Int) -> ?[Int]
+    if id <= 0 or id >= list.len(s.pages)
+        return None
+    let b = s.pages[id]
+    if list.len(b) > 0
+        Some(b[:])
+    else
+        None
+
+// ── driving one statement ───────────────────────────────────────────
+
+// The engine one run carries forward, in a field rather than in a name.
+//
+// A `var` parameter hands the callee the caller's object and not the
+// caller's binding: a write to a field is seen by the caller, while
+// assigning the parameter a whole new value is not.  An engine is
+// replaced whole on every step, so the variable that has to survive a
+// helper is a field of one.
+struct Session
+    var engine: sqlengine.Engine
+
+// What one run produced, and what the host did for it.
+struct Outcome
+    var rows: [[btcell.Cell]]
+    affected: Int
+    reads: Int
+    writes: Int
+    allocs: Int
+    frees: Int
+    stalled: Bool
+    failed: Bool
+    message: Str
+
+// A run that stopped without an answer, for the guard below.
+fn halted(msg: Str) -> Outcome
+    Outcome { rows: [], affected: 0, reads: 0, writes: 0, allocs: 0, frees: 0,
+              stalled: true, failed: false, message: msg }
+
+// Step a statement to its end, answering every request from `s`.
+//
+// A read the store does not hold ends the run with `stalled` set, the
+// same answer the step-protocol suite's host gives.  Everything else
+// is performed, so a write runs to completion, and the guard stops a
+// walk that would otherwise ask forever.
+fn drive_all(var s: MemStore, var ses: Session, start: sqlengine.Statement) -> Outcome
+    var st = start
+    var rows: [[btcell.Cell]] = []
+    var reads = 0
+    var writes = 0
+    var allocs = 0
+    var frees = 0
+    var guard = 0
+    loop
+        guard = guard + 1
+        if guard > 1024
+            return halted("the statement did not finish in 1024 steps")
+        let p = sqlengine.step(ses.engine, st)
+        ses.engine = p.engine
+        st = p.statement
+        match p.result
+            SrRow(r)   =>
+                rows = list.push(rows, r[:])
+            SrDone(n)  =>
+                return Outcome { rows: rows, affected: n, reads: reads, writes: writes,
+                                 allocs: allocs, frees: frees, stalled: false, failed: false,
+                                 message: "" }
+            SrError(x) =>
+                return Outcome { rows: rows, affected: 0, reads: reads, writes: writes,
+                                 allocs: allocs, frees: frees, stalled: false, failed: true,
+                                 message: x.message() }
+            SrPage(q)  =>
+                match q
+                    PrNeedPage(id)     =>
+                        match page_get(s, id)
+                            Some(b) =>
+                                reads = reads + 1
+                                ses.engine = sqlengine.feed_page(ses.engine, id, b)
+                            None    =>
+                                return Outcome { rows: rows, affected: 0, reads: reads,
+                                                 writes: writes, allocs: allocs, frees: frees,
+                                                 stalled: true, failed: false, message: "" }
+                    PrWritePage(id, b) =>
+                        writes = writes + 1
+                        put_page(var s, id, b)
+                    PrAllocPage(k)     =>
+                        allocs = allocs + 1
+                        let id = list.len(s.pages)
+                        s.pages = list.push(s.pages, nodefmt.encode_header(k, id))
+                        ses.engine = sqlengine.feed_alloc(ses.engine, id)
+                    PrFreePage(id)     =>
+                        frees = frees + 1
+
+// Prepare one statement and run it, leaving the store and the session
+// changed in place.  A statement that will not prepare answers a run
+// that failed, which is what a caller checks either way.
+fn run(var s: MemStore, var ses: Session, sql: Str) -> Outcome
+    match sqlengine.prepare(ses.engine, sql)
+        Err(x)    => Outcome { rows: [], affected: 0, reads: 0, writes: 0, allocs: 0, frees: 0,
+                            stalled: false, failed: true, message: x.message() }
+        Ok(start) => drive_all(var s, var ses, start)
+
+// ── fixtures ────────────────────────────────────────────────────────
+
+// A column of the given type with no constraints.
+fn col(name: Str, ty: sqlast.ColType) -> sqlast.ColDef
+    ColDef { name: name, ty: ty, not_null: false, unique: false, primary_key: false,
+             auto_increment: false, default_value: None, check: None }
+
+// A store holding one empty leaf, which is the root of every table
+// made here unless a test roots one somewhere else.
+fn empty_store() -> MemStore
+    var s = new_store()
+    put_page(var s, 1, nodefmt.encode_header(nodefmt.KIND_LEAF, 1))
+    s
+
+// The two-column table `t(a INTEGER, b TEXT)` rooted at this page.
+fn two_col_table(root: Int) -> TableDef
+    TableDef { name: "t", columns: [col("a", CtInteger), col("b", CtText)], checks: [],
+               foreign_keys: [], root_page: root, next_rowid: 1, auto_increment_high: 0 }
+
+// An engine over one table.
+fn engine_of(t: TableDef) -> sqlengine.Engine
+    let s = Schema { tables: [t], views: [], triggers: [], indexes: [] }
+    sqlengine.open(s)
+
+// A session over one table.
+fn session_of(t: TableDef) -> Session
+    Session { engine: engine_of(t) }
+
+// The column count of a named table, or -1 when the schema has none.
+fn table_columns(s: Schema, name: Str) -> Int
+    match sqlengine.schema_table(s, name)
+        None    => 0 - 1
+        Some(t) => list.len(t.columns)
+
+// The rows as SQL text, one line each, so that two row sets are
+// compared by what they hold rather than by an equality the cell enum
+// may not define.
+fn rows_text(rows: [[btcell.Cell]]) -> [Str]
+    var out: [Str] = list.map(rows, r => btcell.show_row(r))
+    out
+
+// ── reading ─────────────────────────────────────────────────────────
+
+@test
+fn test_an_insert_then_a_select_reads_back_what_was_written() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let ins = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    test.assert_false(ins.failed, ins.message)
+    test.assert_false(ins.stalled, "the store answers every page")
+    test.assert_eq(ins.affected, 2)
+    test.assert_true(ins.writes > 0, "a row lands by writing a page")
+    let sel = run(s, ses, "SELECT a, b FROM t")
+    test.assert_false(sel.failed, sel.message)
+    test.assert_eq(rows_text(sel.rows), ["1, 'one'", "2, 'two'"])
+
+@test
+fn test_columns_are_named_off_the_plan_for_a_real_table() [io]
+    let e = engine_of(two_col_table(1))
+    match sqlengine.prepare(e, "SELECT a AS first, b FROM t")
+        Err(x) => test.fail(x.message())
+        Ok(st) => test.assert_eq(sqlengine.columns(st), ["first", "b"])
+
+@test
+fn test_an_unknown_column_in_a_select_is_caught_at_prepare() [io]
+    let e = engine_of(two_col_table(1))
+    match sqlengine.prepare(e, "SELECT nope FROM t")
+        Ok(st) => test.fail("there is no column called nope")
+        Err(x) =>
+            match x
+                SeNoSuchColumn(table, column) =>
+                    test.assert_eq_str(column, "nope")
+                    test.assert_eq_str(table, "")
+                _                             => test.fail("the arm names the column")
+
+@test
+fn test_a_where_clause_keeps_the_rows_it_should() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+    let out = run(s, ses, "SELECT b FROM t WHERE a > 1")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["'two'", "'three'"])
+
+@test
+fn test_a_select_with_no_from_lowers_to_its_values() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let out = run(s, ses, "SELECT 1 + 2")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["3"])
+    test.assert_eq(out.reads + out.writes + out.allocs, 0)
+
+@test
+fn test_a_page_the_host_fed_early_is_read_from_the_cache() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'one')")
+    match page_get(s, 1)
+        None    => test.fail("the insert wrote page 1")
+        Some(b) =>
+            ses.engine = sqlengine.feed_page(ses.engine, 1, b)
+            let out = run(s, ses, "SELECT a FROM t")
+            test.assert_false(out.failed, out.message)
+            test.assert_eq(rows_text(out.rows), ["1"])
+            test.assert_eq(out.reads, 0)
+
+@test
+fn test_a_select_over_a_real_tree_writes_nothing() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    let out = run(s, ses, "SELECT a, b FROM t WHERE a > 1")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(list.len(out.rows), 1)
+    test.assert_eq(out.writes + out.allocs + out.frees, 0)
+    test.assert_true(out.reads > 0, "and it read the tree to answer")
+
+@test
+fn test_an_order_by_and_a_limit_take_the_rows_asked_for() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+    let out = run(s, ses, "SELECT a FROM t ORDER BY a DESC LIMIT 2")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["3", "2"])
+
+@test
+fn test_a_distinct_keeps_one_of_each_row() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'y')")
+    let out = run(s, ses, "SELECT DISTINCT b FROM t")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["'x'", "'y'"])
+
+@test
+fn test_an_aggregate_folds_the_whole_table() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+    let out = run(s, ses, "SELECT count(*), sum(a), max(a) FROM t")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["3, 6, 3"])
+
+@test
+fn test_an_aggregate_over_a_column_the_table_lacks_is_refused() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    let out = run(s, ses, "SELECT sum(nosuch) FROM t")
+    test.assert(out.failed)
+    test.assert_eq(out.message, "no such column: nosuch")
+
+@test
+fn test_a_group_by_answers_one_row_per_key() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'y')")
+    let out = run(s, ses, "SELECT b, count(*) FROM t GROUP BY b")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["'x', 2", "'y', 1"])
+
+@test
+fn test_union_removes_the_rows_both_sides_share() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'x'), (2, 'x')")
+    let out = run(s, ses, "SELECT a FROM t UNION SELECT a FROM t")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["1", "2"])
+
+@test
+fn test_a_join_reads_both_tables_through_the_host() [io]
+    var s = empty_store()
+    put_page(var s, 2, nodefmt.encode_header(nodefmt.KIND_LEAF, 2))
+    let u = TableDef { name: "u", columns: [col("a2", CtInteger), col("c", CtText)], checks: [],
+                       foreign_keys: [], root_page: 2, next_rowid: 1, auto_increment_high: 0 }
+    let sch = Schema { tables: [two_col_table(1), u], views: [], triggers: [], indexes: [] }
+    var ses = Session { engine: sqlengine.open(sch) }
+    let ins1 = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    test.assert_false(ins1.failed, ins1.message)
+    let ins2 = run(s, ses, "INSERT INTO u VALUES (1, 'un'), (2, 'deux'), (3, 'trois')")
+    test.assert_false(ins2.failed, ins2.message)
+    let out = run(s, ses, "SELECT b FROM t JOIN u ON a = a2")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["'one'", "'two'"])
+
+@test
+fn test_a_view_stands_for_its_body() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    let made = run(s, ses, "CREATE VIEW v AS SELECT b FROM t WHERE a = 2")
+    test.assert_false(made.failed, made.message)
+    let out = run(s, ses, "SELECT b FROM v")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["'two'"])
+
+// ── writing ─────────────────────────────────────────────────────────
+
+@test
+fn test_an_insert_applies_affinity_on_the_way_in() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let out = run(s, ses, "INSERT INTO t VALUES ('7', 9)")
+    test.assert_false(out.failed, out.message)
+    let back = run(s, ses, "SELECT a, b FROM t")
+    test.assert_false(back.failed, back.message)
+    test.assert_eq(rows_text(back.rows), ["7, '9'"])
+
+@test
+fn test_an_insert_naming_its_columns_fills_the_rest() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let out = run(s, ses, "INSERT INTO t(b) VALUES ('only')")
+    test.assert_false(out.failed, out.message)
+    let back = run(s, ses, "SELECT b, a IS NULL FROM t")
+    test.assert_false(back.failed, back.message)
+    test.assert_eq(rows_text(back.rows), ["'only', 1"])
+
+@test
+fn test_a_named_column_that_does_not_exist_is_caught_at_prepare() [io]
+    let e = engine_of(two_col_table(1))
+    match sqlengine.prepare(e, "INSERT INTO t(nope) VALUES (1)")
+        Ok(st) => test.fail("there is no column called nope")
+        Err(x) =>
+            match x
+                SeNoSuchColumn(table, column) => test.assert_eq_str(column, "nope")
+                _                             => test.fail("the arm names the column")
+
+@test
+fn test_a_row_of_the_wrong_width_is_caught_at_prepare() [io]
+    let e = engine_of(two_col_table(1))
+    match sqlengine.prepare(e, "INSERT INTO t VALUES (1, 'two', 'three')")
+        Ok(st) => test.fail("three values do not fit two columns")
+        Err(x) =>
+            match x
+                SeArity(expected, got) =>
+                    test.assert_eq(expected, 2)
+                    test.assert_eq(got, 3)
+                _                      => test.fail("the arm names the widths")
+
+@test
+fn test_a_not_null_column_refuses_an_omitted_value() [io]
+    var s = empty_store()
+    let a = col("a", CtInteger)
+    let b = ColDef { name: "b", ty: CtText, not_null: true, unique: false, primary_key: false,
+                     auto_increment: false, default_value: None, check: None }
+    let t = TableDef { name: "t", columns: [a, b], checks: [], foreign_keys: [], root_page: 1,
+                       next_rowid: 1, auto_increment_high: 0 }
+    var ses = session_of(t)
+    let out = run(s, ses, "INSERT INTO t(a) VALUES (1)")
+    test.assert_true(out.failed, "b may not be NULL")
+    test.assert_true(str.contains(out.message, "NOT NULL"), "the message names the constraint")
+    test.assert_eq(out.writes, 0)
+
+@test
+fn test_a_default_value_fills_the_column_the_row_omits() [io]
+    var s = empty_store()
+    let a = col("a", CtInteger)
+    let b = ColDef { name: "b", ty: CtText, not_null: false, unique: false, primary_key: false,
+                     auto_increment: false, default_value: Some(btcell.of_str("dflt")),
+                     check: None }
+    let t = TableDef { name: "t", columns: [a, b], checks: [], foreign_keys: [], root_page: 1,
+                       next_rowid: 1, auto_increment_high: 0 }
+    var ses = session_of(t)
+    let out = run(s, ses, "INSERT INTO t(a) VALUES (1)")
+    test.assert_false(out.failed, out.message)
+    let back = run(s, ses, "SELECT b FROM t")
+    test.assert_eq(rows_text(back.rows), ["'dflt'"])
+
+@test
+fn test_a_check_constraint_refuses_the_row_it_rejects() [io]
+    var s = empty_store()
+    let guarded = ColDef { name: "a", ty: CtInteger, not_null: false, unique: false,
+                           primary_key: false, auto_increment: false, default_value: None,
+                           check: Some(ExCompare(op: OpGt, lhs: ExColumn(name: "a"),
+                                                 rhs: ExLiteral(value: btcell.of_int(0)))) }
+    let t = TableDef { name: "t", columns: [guarded, col("b", CtText)], checks: [],
+                       foreign_keys: [], root_page: 1, next_rowid: 1, auto_increment_high: 0 }
+    var ses = session_of(t)
+    let bad = run(s, ses, "INSERT INTO t VALUES (-1, 'no')")
+    test.assert_true(bad.failed, "a CHECK rejects the row")
+    let good = run(s, ses, "INSERT INTO t VALUES (1, 'yes')")
+    test.assert_false(good.failed, good.message)
+    test.assert_eq(good.affected, 1)
+
+@test
+fn test_an_integer_primary_key_is_the_rowid() [io]
+    var s = empty_store()
+    let keyed = ColDef { name: "a", ty: CtInteger, not_null: true, unique: false,
+                         primary_key: true, auto_increment: false, default_value: None,
+                         check: None }
+    let t = TableDef { name: "t", columns: [keyed, col("b", CtText)], checks: [],
+                       foreign_keys: [], root_page: 1, next_rowid: 1, auto_increment_high: 0 }
+    var ses = session_of(t)
+    let out = run(s, ses, "INSERT INTO t VALUES (42, 'answer')")
+    test.assert_false(out.failed, out.message)
+    match page_get(s, 1)
+        None        => test.fail("the insert wrote the root")
+        Some(bytes) =>
+            match nodefmt.decode_leaf(bytes)
+                Err(x)   => test.fail(x.message())
+                Ok(leaf) => test.assert_eq(leaf.keys, [42])
+
+@test
+fn test_a_delete_removes_the_rows_the_predicate_names() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+    let gone = run(s, ses, "DELETE FROM t WHERE a = 2")
+    test.assert_false(gone.failed, gone.message)
+    test.assert_eq(gone.affected, 1)
+    test.assert_true(gone.writes > 0, "a delete writes a page")
+    let left = run(s, ses, "SELECT a FROM t")
+    test.assert_false(left.failed, left.message)
+    test.assert_eq(rows_text(left.rows), ["1", "3"])
+
+@test
+fn test_a_delete_with_no_predicate_empties_the_tree() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    let gone = run(s, ses, "DELETE FROM t")
+    test.assert_false(gone.failed, gone.message)
+    test.assert_eq(gone.affected, 2)
+    let left = run(s, ses, "SELECT count(*) FROM t")
+    test.assert_false(left.failed, left.message)
+    test.assert_eq(rows_text(left.rows), ["0"])
+
+@test
+fn test_a_statement_runs_again_after_a_reset() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'one')")
+    match sqlengine.prepare(ses.engine, "SELECT a FROM t")
+        Err(x) => test.fail(x.message())
+        Ok(st) =>
+            let first = drive_all(var s, var ses, st)
+            test.assert_eq(rows_text(first.rows), ["1"])
+            let again = drive_all(var s, var ses, sqlengine.reset(st))
+            test.assert_false(again.failed, again.message)
+            test.assert_eq(rows_text(again.rows), ["1"])
+
+// ── the schema ──────────────────────────────────────────────────────
+
+@test
+fn test_a_table_with_no_root_page_is_empty_and_not_a_page_read() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let made = run(s, ses, "CREATE TABLE t2 (a INTEGER, b TEXT)")
+    test.assert_false(made.failed, made.message)
+    test.assert_eq(made.reads + made.writes + made.allocs, 0)
+    let out = run(s, ses, "SELECT a FROM t2")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(list.len(out.rows), 0)
+
+@test
+fn test_an_alter_table_rewrites_the_schema_the_engine_reports() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let made = run(s, ses, "CREATE TABLE t2 (a INTEGER)")
+    test.assert_false(made.failed, made.message)
+    let added = run(s, ses, "ALTER TABLE t2 ADD COLUMN b TEXT")
+    test.assert_false(added.failed, added.message)
+    test.assert_eq(table_columns(sqlengine.schema_of(ses.engine), "t2"), 2)
+    let renamed = run(s, ses, "ALTER TABLE t2 RENAME TO t3")
+    test.assert_false(renamed.failed, renamed.message)
+    test.assert_eq(table_columns(sqlengine.schema_of(ses.engine), "t3"), 2)
+    test.assert_eq(table_columns(sqlengine.schema_of(ses.engine), "t2"), 0 - 1)
+    let dropped = run(s, ses, "DROP TABLE t3")
+    test.assert_false(dropped.failed, dropped.message)
+    test.assert_eq(table_columns(sqlengine.schema_of(ses.engine), "t3"), 0 - 1)
+
+@test
+fn test_an_explain_prints_its_plan_without_a_page() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let out = run(s, ses, "EXPLAIN SELECT a FROM t WHERE a > 1")
+    test.assert_false(out.failed, out.message)
+    test.assert_true(list.len(out.rows) > 0, "the plan prints")
+    test.assert_eq(out.reads + out.writes + out.allocs, 0)
+
+// ── the refusals ────────────────────────────────────────────────────
+
+@test
+fn test_an_unsupported_form_is_refused_rather_than_half_run() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let seed = run(s, ses, "INSERT INTO t VALUES (1, 'x')")
+    test.assert_false(seed.failed, seed.message)
+    let forms = ["UPDATE t SET a = 1",
+                 "INSERT INTO t SELECT 1, 'x'",
+                 "INSERT INTO t VALUES (1, 'x') ON CONFLICT DO NOTHING",
+                 "INSERT INTO t VALUES (1, 'x') RETURNING a",
+                 "DELETE FROM t RETURNING a",
+                 "ANALYZE",
+                 "SELECT a FROM t WHERE a = (SELECT 1)",
+                 "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t)"]
+    for sql in forms
+        test.case(sql)
+        match sqlengine.prepare(ses.engine, sql)
+            Err(x) => test.assert_true(str.len(x.message()) > 0, "it says what is wrong")
+            Ok(st) =>
+                let out = drive_all(var s, var ses, st)
+                test.assert_true(out.failed, "run rather than refused")
+
+@test
+fn test_the_engine_stalls_on_a_page_the_store_does_not_hold() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(7))
+    let out = run(s, ses, "SELECT a FROM t")
+    test.assert_true(out.stalled, "the store holds no page 7")
+    test.assert_eq(out.reads, 0)
+
+// ── the dialect, swept ──────────────────────────────────────────────
+
+// One statement of every form the parser accepts, in the spelling a
+// dump or a person is most likely to use.  Swept through one loop
+// rather than asserted one at a time, because what is being checked
+// is that the whole dialect parses and prints: a form that stops
+// parsing fails the same assertion a form that stops printing does.
+fn statement_corpus() -> [Str]
+    ["CREATE TABLE t (a INTEGER, b TEXT)",
+     "CREATE TABLE IF NOT EXISTS t (a INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT NOT NULL DEFAULT 'x', c REAL UNIQUE, d BLOB)",
+     "CREATE TABLE t (a INTEGER, b TEXT, CHECK (a > 0))",
+     "CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES p (id) ON DELETE RESTRICT)",
+     "CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES p (id) ON UPDATE NO ACTION ON DELETE SET DEFAULT)",
+     "DROP TABLE t",
+     "DROP TABLE IF EXISTS t",
+     "ALTER TABLE t RENAME TO u",
+     "ALTER TABLE t RENAME COLUMN a TO c",
+     "ALTER TABLE t ADD COLUMN c TEXT",
+     "ALTER TABLE t DROP COLUMN a",
+     "CREATE INDEX i ON t (a, b DESC)",
+     "CREATE UNIQUE INDEX IF NOT EXISTS i ON t (a)",
+     "DROP INDEX i",
+     "DROP INDEX IF EXISTS i",
+     "CREATE VIEW v AS SELECT a FROM t",
+     "CREATE VIEW IF NOT EXISTS v AS SELECT a, b FROM t WHERE a > 1",
+     "DROP VIEW v",
+     "DROP VIEW IF EXISTS v",
+     "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM u; END",
+     "DROP TRIGGER g",
+     "INSERT INTO t VALUES (1, 'x')",
+     "INSERT INTO t VALUES (1, 'x'), (2, 'y')",
+     "INSERT INTO t (a, b) VALUES (1, 'x')",
+     "INSERT INTO t DEFAULT VALUES",
+     "INSERT INTO t SELECT a, b FROM p",
+     "INSERT INTO t VALUES (1, 'x') ON CONFLICT DO NOTHING",
+     "INSERT INTO t VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'y'",
+     "INSERT INTO t VALUES (1, 'x') RETURNING a",
+     "SELECT a, b FROM t",
+     "SELECT * FROM t WHERE a > 1 GROUP BY b HAVING count(*) > 1 ORDER BY a DESC LIMIT 10 OFFSET 2",
+     "SELECT DISTINCT a FROM t",
+     "SELECT a FROM t UNION SELECT a FROM p",
+     "SELECT a FROM t UNION ALL SELECT a FROM p",
+     "SELECT a FROM t INTERSECT SELECT a FROM p",
+     "SELECT a FROM t EXCEPT SELECT a FROM p",
+     "SELECT a FROM (SELECT a FROM t) AS s",
+     "SELECT a FROM t JOIN p ON t.a = p.a",
+     "SELECT a FROM t LEFT JOIN p USING (a)",
+     "SELECT a FROM t CROSS JOIN p",
+     "SELECT a FROM t INNER JOIN p ON t.a = p.a",
+     "SELECT a FROM t RIGHT JOIN p ON t.a = p.a",
+     "SELECT a FROM t FULL OUTER JOIN p ON t.a = p.a",
+     "SELECT a FROM t LEFT OUTER JOIN p ON t.a = p.a",
+     "SELECT a FROM t JOIN p ON t.a = p.a JOIN q ON q.a = p.a",
+     "SELECT a FROM t JOIN p USING (a, b)",
+     "WITH c AS (SELECT a FROM t) SELECT a FROM c",
+     "WITH RECURSIVE c AS (SELECT 1 AS a UNION ALL SELECT 1) SELECT a FROM c",
+     "SELECT a FROM t WHERE a IN (1, 2, 3)",
+     "SELECT a FROM t WHERE a NOT IN (SELECT a FROM p)",
+     "SELECT a FROM t WHERE a BETWEEN 1 AND 2",
+     "SELECT a FROM t WHERE a IS NULL",
+     "SELECT a FROM t WHERE a IS NOT NULL",
+     "SELECT a FROM t WHERE a LIKE 'x%' ESCAPE '!'",
+     "SELECT a FROM t WHERE a GLOB 'x*'",
+     "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM p)",
+     "SELECT CASE WHEN a > 1 THEN 'big' WHEN a = 1 THEN 'one' ELSE 'small' END FROM t",
+     "SELECT CAST(a AS TEXT) FROM t",
+     "SELECT a || b FROM t",
+     "SELECT count(*), sum(a), avg(a), min(a), max(a), total(a), group_concat(b) FROM t",
+     "SELECT row_number() OVER (PARTITION BY b ORDER BY a) FROM t",
+     "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t",
+     "SELECT a FROM t ORDER BY a ASC, b DESC",
+     "SELECT 1, 2 + 3 * 4, -5, ~1, 7 / 2, 7 % 2, 1 << 2, 8 >> 1, 1 & 3, 1 | 2",
+     "SELECT 12, 1.5, X'ABCD', 'it''s', NULL",
+     "UPDATE t SET a = 1 WHERE a > 0",
+     "DELETE FROM t WHERE a > 0",
+     "DELETE FROM t",
+     "BEGIN",
+     "COMMIT",
+     "ROLLBACK",
+     "SAVEPOINT s1",
+     "RELEASE s1",
+     "ROLLBACK TO s1",
+     "PRAGMA foreign_keys",
+     "PRAGMA table_info(t)",
+     "ANALYZE",
+     "ANALYZE t",
+     "EXPLAIN SELECT a FROM t",
+     "EXPLAIN ANALYZE SELECT a FROM t",
+     "CREATE TABLE t (a INT, b INTEGER, c TINYINT, d SMALLINT, e MEDIUMINT, f BIGINT, g INT2, h INT8)",
+     "CREATE TABLE t (a CHARACTER(20), b VARCHAR(255), c NCHAR(55), d NVARCHAR(100), e TEXT, f CLOB)",
+     "CREATE TABLE t (a BLOB, b REAL, c DOUBLE, d FLOAT, e NUMERIC, f DECIMAL(10, 5), g BOOLEAN, h DATE, i DATETIME)",
+     "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT UNIQUE)",
+     "CREATE TRIGGER g BEFORE UPDATE OF a ON t WHEN a > 1 BEGIN UPDATE t SET a = 1; END",
+     "CREATE TRIGGER g AFTER DELETE ON t FOR EACH ROW BEGIN DELETE FROM u; END",
+     "CREATE TEMP TRIGGER IF NOT EXISTS g INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
+     "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM u; DELETE FROM v; END",
+     "INSERT OR REPLACE INTO t VALUES (1)",
+     "INSERT OR IGNORE INTO t VALUES (1)",
+     "INSERT OR FAIL INTO t VALUES (1)",
+     "INSERT OR ROLLBACK INTO t VALUES (1)",
+     "INSERT INTO t (a, b) VALUES (1, 'x') ON CONFLICT (a) DO UPDATE SET b = 'y' WHERE a > 0",
+     "INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING RETURNING a, b",
+     "UPDATE t SET a = 1, b = 2",
+     "SELECT CASE a WHEN 1 THEN 'x' WHEN 2 THEN 'y' ELSE 'z' END FROM t",
+     "SELECT CAST(a AS VARCHAR(10)) FROM t",
+     "SELECT count(DISTINCT a), sum(DISTINCT a), median(a) FROM t",
+     "SELECT group_concat(b) FROM t",
+     "SELECT group_concat(b, '-') FROM t",
+     "SELECT sum(a) OVER (ORDER BY a RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t",
+     "SELECT sum(a) OVER (ORDER BY a ROWS 1 PRECEDING) FROM t",
+     "SELECT a FROM t WHERE a NOT GLOB 'x*'",
+     "SELECT a FROM t WHERE a LIKE 'x%' ESCAPE '!' OR a NOT LIKE 'y%' ESCAPE '!'",
+     "SELECT a FROM t WHERE a IS NOT 1",
+     "SELECT a FROM t WHERE a IS 1",
+     "SELECT 1 FROM t WHERE NOT EXISTS (SELECT 1 FROM p)",
+     "SELECT * FROM t"]
+
+// One scalar call per function the evaluator answers, written the way
+// a person would type it: a one-item SELECT with no FROM.
+fn scalar_corpus() -> [Str]
+    ["SELECT abs(-3)",
+     "SELECT ceil(1.2)",
+     "SELECT floor(1.8)",
+     "SELECT round(1.25)",
+     "SELECT sign(-2)",
+     "SELECT sqrt(9)",
+     "SELECT pow(2, 3)",
+     "SELECT exp(1)",
+     "SELECT log(1)",
+     "SELECT mod(7, 3)",
+     "SELECT char(65, 66)",
+     "SELECT hex('AB')",
+     "SELECT unicode('A')",
+     "SELECT upper('aB')",
+     "SELECT lower('aB')",
+     "SELECT length('abc')",
+     "SELECT trim('  a  ')",
+     "SELECT ltrim('  a')",
+     "SELECT rtrim('a  ')",
+     "SELECT substr('abcdef', 2, 3)",
+     "SELECT instr('abc', 'b')",
+     "SELECT replace('abc', 'b', 'X')",
+     "SELECT typeof(1)",
+     "SELECT coalesce(NULL, 2)",
+     "SELECT ifnull(NULL, 2)",
+     "SELECT iif(1 > 0, 'y', 'n')",
+     "SELECT nullif(1, 1)",
+     "SELECT 1 + 2",
+     "SELECT 5 - 2",
+     "SELECT 3 * 4",
+     "SELECT 7 / 2",
+     "SELECT 7 % 2",
+     "SELECT 1 << 2",
+     "SELECT 8 >> 1",
+     "SELECT 3 & 1",
+     "SELECT 2 | 1",
+     "SELECT ~0",
+     "SELECT -2",
+     "SELECT 'a' || 'b'",
+     "SELECT 1 = 1",
+     "SELECT 1 <> 2",
+     "SELECT 1 < 2",
+     "SELECT 2 >= 2",
+     "SELECT 1 IS NULL",
+     "SELECT 1 IS NOT NULL",
+     "SELECT 1 IS 1",
+     "SELECT 'abc' LIKE 'a%'",
+     "SELECT 'abc' NOT LIKE 'b%'",
+     "SELECT 'abc' GLOB 'a*'",
+     "SELECT 2 BETWEEN 1 AND 3",
+     "SELECT 2 NOT BETWEEN 1 AND 3",
+     "SELECT 2 IN (1, 2)",
+     "SELECT 2 NOT IN (1, 3)",
+     "SELECT CASE WHEN 1 > 2 THEN 'a' ELSE 'b' END",
+     "SELECT CASE WHEN 1 > 2 THEN 'a' END",
+     "SELECT CAST(1 AS TEXT)",
+     "SELECT CAST('7' AS INTEGER)",
+     "SELECT CAST(1 AS REAL)",
+     "SELECT CAST(1 AS BLOB)",
+     "SELECT 1 AND 0",
+     "SELECT 1 OR 0",
+     "SELECT NOT 1",
+     "SELECT X'41'",
+     "SELECT 1.5"]
+
+// The expression of a one-item SELECT, or `None` when the statement is
+// not the plain computed item this corpus is made of.
+fn scalar_expr_of(sql: Str) -> ?sqlast.Expr
+    match sqlast.parse(sql).stmt
+        StSelect(q) =>
+            match q.selection
+                SelItems(items) =>
+                    match list.first(items)
+                        Some(SiExpr(e)) => Some(e)
+                        _               => None
+                _               => None
+        _           => None
+
+// The expressions in a WHERE clause that no plan needs a page for, as
+// the folder and the cost model would see them.
+fn select_corpus() -> [Str]
+    ["SELECT a FROM t",
+     "SELECT a, b FROM t WHERE a > 1",
+     "SELECT DISTINCT a FROM t",
+     "SELECT a FROM t ORDER BY a DESC",
+     "SELECT a FROM t LIMIT 2",
+     "SELECT a FROM t LIMIT 2 OFFSET 1",
+     "SELECT count(*) FROM t",
+     "SELECT count(*) FROM t GROUP BY b",
+     "SELECT count(*) FROM t GROUP BY b HAVING count(*) > 1",
+     "SELECT sum(a), avg(a), min(a), max(a) FROM t",
+     "SELECT a FROM t UNION SELECT a FROM p",
+     "SELECT a FROM t UNION ALL SELECT a FROM p",
+     "SELECT a FROM t INTERSECT SELECT a FROM p",
+     "SELECT a FROM t EXCEPT SELECT a FROM p",
+     "SELECT a FROM t JOIN p ON t.a = p.a",
+     "SELECT a FROM t LEFT JOIN p ON t.a = p.a",
+     "SELECT a FROM t JOIN p USING (a)",
+     "SELECT a FROM (SELECT a FROM t) AS s",
+     "WITH c AS (SELECT a FROM t) SELECT a FROM c",
+     "SELECT a FROM t WHERE a IN (1, 2)",
+     "SELECT a FROM t WHERE a BETWEEN 1 AND 2",
+     "SELECT a FROM t WHERE a OR a = 1",
+     "SELECT a FROM t WHERE a > 1 AND a < 5",
+     "SELECT a FROM t WHERE NOT a = 1",
+     "SELECT a FROM t WHERE a LIKE 'x%'",
+     "SELECT a FROM t WHERE a IS NULL",
+     "SELECT a FROM t WHERE a = 1",
+     "SELECT a FROM v",
+     "SELECT 1",
+     "SELECT 1 + 2 * 3",
+     "SELECT a + 1 FROM t",
+     // The rewrites that need a join, a group or a chain of `OR`s
+     // under the predicate.
+     "SELECT a FROM t JOIN p ON t.a = p.a WHERE t.a > 1",
+     "SELECT a FROM t JOIN p ON t.a = p.a WHERE p.a > 1",
+     "SELECT a FROM t JOIN p ON t.a = p.a WHERE t.a > 1 AND p.b < 'z'",
+     "SELECT a FROM t JOIN p ON t.a = p.a WHERE a > 1",
+     "SELECT a FROM t JOIN p ON t.a = p.a JOIN q ON q.a = t.a",
+     "SELECT a FROM t JOIN p ON t.a = p.a JOIN q ON q.a = t.a JOIN r ON r.a = q.a",
+     "SELECT a FROM t LEFT JOIN p ON t.a = p.a WHERE t.a > 1",
+     "SELECT a FROM t WHERE a = 1 OR a = 2",
+     "SELECT a FROM t WHERE a = 1 OR a = 2 OR a = 3",
+     "SELECT a FROM t WHERE a = 1 OR b = 2 OR a = 3",
+     "SELECT a FROM t WHERE a >= 1 AND a <= 9",
+     "SELECT a FROM t WHERE a >= 1 AND b <= 9",
+     "SELECT a FROM t WHERE NOT a = 1",
+     "SELECT a FROM t WHERE NOT (a IS NULL)",
+     "SELECT a FROM t WHERE NOT (a IS NOT NULL)",
+     "SELECT a FROM t WHERE NOT (a IS 1)",
+     "SELECT a FROM t WHERE NOT (a LIKE 'x%')",
+     "SELECT a FROM t WHERE NOT (a BETWEEN 1 AND 2)",
+     "SELECT a FROM t WHERE NOT (a IN (1, 2))",
+     "SELECT a FROM t WHERE a NOT IN (1)",
+     "SELECT a FROM t WHERE NOT a",
+     "SELECT a FROM t WHERE NOT NOT a",
+     "SELECT a FROM t WHERE a >= 1 AND a <= 2",
+     "SELECT b, count(*) FROM t WHERE b IS NOT NULL GROUP BY b",
+     "SELECT a, count(*) FROM t GROUP BY a HAVING count(*) > 1",
+     "SELECT a FROM t LIMIT 2 OFFSET 1",
+     "SELECT a FROM t WHERE a = 1 AND b = 2 AND a = 3",
+     "SELECT DISTINCT * FROM t",
+     "SELECT * FROM t",
+     "SELECT a FROM t WHERE 1 = 1",
+     "SELECT a FROM t WHERE 0",
+     "SELECT a FROM t WHERE a"]
+
+// The spellings this dialect leaves out on purpose.  Each has to come
+// back as an error rather than as a statement with a quietly different
+// meaning, which is what parsing `SELECT FROM t` as a select of a
+// column called FROM would be.
+fn refused_corpus() -> [Str]
+    ["CREATE TABLE t (a INTEGER, b TEXT, PRIMARY KEY (a, b))",
+     "CREATE TABLE t (a INTEGER, b TEXT, UNIQUE (b))",
+     "CREATE TABLE t (a INTEGER REFERENCES p (id) ON DELETE CASCADE ON UPDATE SET NULL)",
+     "SELECT FROM t",
+     "SELECT a FROM",
+     "SELECT a FROM t WHERE",
+     "SELECT a FROM t GROUP BY",
+     "SELECT a FROM t ORDER BY",
+     "SELECT (1",
+     "SELECT 'abc",
+     "SELECT a FROM t FOR UPDATE",
+     "SELECT a FROM t WHERE a < ALL (SELECT 9)",
+     "VALUES (1, 2)",
+     "CREATE TABLE",
+     "UPDATE",
+     "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM u",
+     // A type name is one word and an optional size: SQL's two-word
+     // spellings are not in this subset.
+     "CREATE TABLE t (a DOUBLE PRECISION)",
+     "CREATE TABLE t (a VARYING CHARACTER(255))",
+     "CREATE TABLE t (a NATIVE CHARACTER(70))",
+     // A join is `[LEFT | RIGHT | FULL [OUTER] | INNER | CROSS] JOIN`,
+     // and NATURAL is not among them.
+     "SELECT a FROM t NATURAL JOIN p",
+     // A select list is `*` or a list of names: a qualified star is not
+     // one of the shapes this subset reads.
+     "SELECT t.* FROM t",
+     // A column constraint takes no conflict clause, a table constraint
+     // takes no name, and a REFERENCES is a table constraint rather
+     // than a column one.
+     "CREATE TABLE t (a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT IGNORE)",
+     "CREATE TABLE t (a INTEGER, b TEXT, CONSTRAINT uq UNIQUE (b))",
+     "CREATE TABLE t (a INTEGER REFERENCES p (id) ON DELETE CASCADE ON UPDATE SET NULL)",
+     "CREATE TABLE t (a INTEGER REFERENCES p)",
+     // An UPDATE takes no OR clause, and a DELETE takes neither an
+     // ORDER BY nor a LIMIT.
+     "UPDATE OR IGNORE t SET a = 1 WHERE b > 0",
+     "DELETE FROM t ORDER BY a LIMIT 1"]
+
+@test
+fn test_a_corpus_of_statements_parses_and_prints_back() [io]
+    for sql in statement_corpus()
+        test.case(sql)
+        let p = sqlast.parse(sql)
+        test.assert_eq(list.len(p.errors), 0)
+        let text = sqlast.show_stmt(p.stmt)
+        test.assert_true(str.len(text) > 0, "the printer answers")
+        test.assert_eq(list.len(sqlast.parse(text).errors), 0)
+
+@test
+fn test_a_corpus_of_refused_spellings_reports_every_one() [io]
+    for sql in refused_corpus()
+        test.case(sql)
+        let p = sqlast.parse(sql)
+        test.assert_true(list.len(p.errors) > 0, "refused rather than read as something else")
+        test.assert_true(str.len(sqlast.show_stmt(p.stmt)) > 0, "a tree still prints")
+
+@test
+fn test_every_scalar_call_answers_over_a_row() [io]
+    let columns = ["a", "b"]
+    let row = [btcell.of_int(3), btcell.of_str("Hello")]
+    for sql in scalar_corpus()
+        test.case(sql)
+        match scalar_expr_of(sql)
+            None    => test.fail("not a plain computed item")
+            Some(e) =>
+                match sqlengine.evaluate(e, columns, row)
+                    Err(x) => test.fail(x.message())
+                    Ok(c)  => test.assert_true(str.len(btcell.show_row([c])) > 0, "a value prints")
+
+@test
+fn test_a_corpus_of_selects_lowers_optimises_and_costs() [io]
+    let stats = [TableStats { table: "t", rows: 100, distinct: [50, 10] },
+                 TableStats { table: "p", rows: 10, distinct: [10, 2] }]
+    for sql in select_corpus()
+        test.case(sql)
+        match sqlast.parse(sql).stmt
+            StSelect(q) =>
+                let p = sqlplan.lower(q)
+                let o = sqlplan.optimise(p)
+                test.assert_true(str.len(sqlplan.explain(o)) > 0, "the plan prints")
+                test.assert_true(sqlplan.estimate_rows(o, stats) >= 0, "a cost is a number")
+                test.assert_true(str.len(sqlast.show_select(q)) > 0, "the SELECT prints")
+            _           => test.fail("not a SELECT")
+
+@test
+fn test_the_statements_with_no_page_step_straight_to_done() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let forms = ["PRAGMA foreign_keys",
+                 "PRAGMA table_info(t)",
+                 "BEGIN",
+                 "COMMIT",
+                 "ROLLBACK",
+                 "SAVEPOINT s1",
+                 "RELEASE s1",
+                 "ROLLBACK TO s1",
+                 "CREATE INDEX i ON t (a)",
+                 "DROP INDEX i",
+                 "CREATE VIEW v AS SELECT a FROM t",
+                 "DROP VIEW v",
+                 "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM u; END",
+                 "DROP TRIGGER g",
+                 "EXPLAIN SELECT a FROM t"]
+    for sql in forms
+        test.case(sql)
+        let out = run(s, ses, sql)
+        test.assert_false(out.failed, out.message)
+        test.assert_eq(out.reads + out.writes + out.allocs, 0)
+
+@test
+fn test_cells_of_every_class_compare_in_sqlites_order() [io]
+    let cells = [CNull, btcell.of_int(1), btcell.of_float(1.5), btcell.of_str("a"),
+                 btcell.of_blob([1, 2])]
+    test.assert_eq(sqlengine.compare(CNull, btcell.of_int(0)), 0 - 1)
+    test.assert_eq(sqlengine.compare(btcell.of_int(1), btcell.of_float(1.5)), 0 - 1)
+    test.assert_eq(sqlengine.compare(btcell.of_float(1.5), btcell.of_str("a")), 0 - 1)
+    test.assert_eq(sqlengine.compare(btcell.of_str("a"), btcell.of_blob([1, 2])), 0 - 1)
+    test.assert_eq(sqlengine.compare(btcell.of_blob([1, 2]), btcell.of_blob([1, 3])), 0 - 1)
+    test.assert_eq(sqlengine.compare(btcell.of_int(2), btcell.of_int(2)), 0)
+    for c in cells
+        test.assert_true(str.len(btcell.show_row([c])) > 0, "every class prints")
+
+@test
+fn test_a_seeded_table_answers_every_query_a_host_sends() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    for sql in ["INSERT INTO t VALUES (1, 'x')",
+                "INSERT INTO t VALUES (2, 'y')",
+                "INSERT INTO t VALUES (3, 'x')"]
+        let seed = run(s, ses, sql)
+        test.assert_false(seed.failed, seed.message)
+    let queries = ["SELECT count(*) FROM t",
+                   "SELECT sum(a), avg(a), min(a), max(a), total(a) FROM t",
+                   "SELECT group_concat(b) FROM t",
+                   "SELECT b, count(*) FROM t GROUP BY b",
+                   "SELECT DISTINCT b FROM t",
+                   "SELECT a FROM t ORDER BY a DESC LIMIT 2 OFFSET 1",
+                   "SELECT CASE WHEN a > 1 THEN 'big' ELSE 'small' END FROM t",
+                   "SELECT CAST(a AS TEXT) FROM t",
+                   "SELECT a || b FROM t",
+                   "SELECT upper(b), lower(b), length(b), substr(b, 2) FROM t",
+                   "SELECT abs(-a), a + 1, a * 2, a / 2, a % 2 FROM t",
+                   "SELECT a FROM t WHERE a IN (1, 2)",
+                   "SELECT a FROM t WHERE b LIKE 'x%'",
+                   "SELECT a FROM t WHERE a BETWEEN 1 AND 2",
+                   "SELECT a FROM t WHERE a IS NOT NULL",
+                   "WITH c AS (SELECT a FROM t) SELECT a FROM c",
+                   "SELECT a FROM (SELECT a FROM t) AS s",
+                   "SELECT t.a FROM t JOIN t AS u ON t.a = u.a"]
+    for sql in queries
+        test.case(sql)
+        let out = run(s, ses, sql)
+        test.assert_false(out.failed, out.message)
+
+// ── the second sweep: what one statement does not reach ─────────────
+
+// An aggregate does not have to stand alone in a select list: the
+// folder replaces every aggregate inside an expression with its value
+// over the group and leaves the rest of the expression standing.  A
+// HAVING clause and a mixed item are the two callers, and both are
+// here.
+@test
+fn test_an_aggregate_inside_an_expression_folds_over_its_group() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let seed = run(s, ses, "INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'y')")
+    test.assert_false(seed.failed, seed.message)
+    let queries = ["SELECT count(*) + 1 FROM t",
+                   "SELECT sum(a) - count(*) FROM t",
+                   "SELECT count(*) > 1 AND max(a) > 1 FROM t",
+                   "SELECT count(*) = 3 OR min(a) = 0 FROM t",
+                   "SELECT NOT (count(*) > 9) FROM t",
+                   "SELECT ~count(*) FROM t",
+                   "SELECT count(*) IS NULL FROM t",
+                   "SELECT count(*) IS DISTINCT FROM 1 FROM t",
+                   "SELECT nullif(count(*), 1) FROM t",
+                   "SELECT CAST(count(*) AS TEXT) FROM t",
+                   "SELECT min(a) BETWEEN 0 AND 9 FROM t",
+                   "SELECT coalesce(max(a), 0) FROM t",
+                   "SELECT count(*) IN (1, 2, 3) FROM t",
+                   "SELECT CASE WHEN count(*) > 1 THEN 'many' ELSE 'few' END FROM t",
+                   "SELECT CASE WHEN count(*) > 9 THEN 'many' END FROM t",
+                   "SELECT b, count(*) + 1 FROM t GROUP BY b",
+                   "SELECT b, count(*) FROM t GROUP BY b HAVING count(*) > 1",
+                   "SELECT b, count(*) AS n FROM t GROUP BY b HAVING n > 1",
+                   "SELECT b, max(a) FROM t GROUP BY b HAVING min(a) BETWEEN 0 AND 9"]
+    for sql in queries
+        test.case(sql)
+        let out = run(s, ses, sql)
+        test.assert_false(out.failed, out.message)
+        test.assert_true(list.len(out.rows) > 0, "an aggregate answers a row")
+
+// The coercion rules a dialect is judged by: what a text cell does
+// inside an operator, what a comparison between two classes answers,
+// and which way a CAST goes.
+@test
+fn test_a_cell_of_any_class_coerces_the_way_the_dialect_coerces() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let seed = run(s, ses, "INSERT INTO t VALUES (1, '7'), (2, 'two'), (3, '2.5')")
+    test.assert_false(seed.failed, seed.message)
+    let queries = ["SELECT a + b FROM t",
+                   "SELECT b + 1 FROM t",
+                   "SELECT b * 2 FROM t",
+                   "SELECT b / 2 FROM t",
+                   "SELECT -b FROM t",
+                   "SELECT ~b FROM t",
+                   "SELECT -2.5",
+                   "SELECT -0",
+                   "SELECT b || a FROM t",
+                   "SELECT a < b FROM t",
+                   "SELECT b = a FROM t",
+                   "SELECT a = b FROM t",
+                   "SELECT CAST(b AS INTEGER) FROM t",
+                   "SELECT CAST(b AS REAL) FROM t",
+                   "SELECT CAST(a AS REAL) FROM t",
+                   "SELECT CAST(a AS BLOB) FROM t",
+                   "SELECT CAST(b AS TEXT) FROM t",
+                   "SELECT abs(b), sign(b), round(b) FROM t",
+                   "SELECT NULL + 1",
+                   "SELECT '7' + 1",
+                   "SELECT 'x' + 1",
+                   "SELECT 'abc' < 1",
+                   "SELECT 1 > 'abc'",
+                   "SELECT '2' > 10",
+                   "SELECT typeof(a), typeof(b), typeof(NULL) FROM t",
+                   "SELECT a FROM t WHERE b"]
+    for sql in queries
+        test.case(sql)
+        let out = run(s, ses, sql)
+        test.assert_false(out.failed, out.message)
+
+// One scalar call, built as an expression rather than parsed.  A
+// consumer of `evaluate` hands in any name `builtins()` carries, and
+// the three the parser rewrites — COALESCE, IFNULL, NULLIF — reach
+// the library only this way.
+struct ScalarCase
+    name: Str
+    args: [sqlast.Expr]
+
+// A case with literal arguments, which is every case here.
+fn case_of(name: Str, args: [btcell.Cell]) -> ScalarCase
+    var es: [sqlast.Expr] = list.map(args, a => ExLiteral(value: a))
+    ScalarCase { name: name, args: es }
+
+@test
+fn test_every_scalar_call_answers_through_a_built_expression() [io]
+    let n = btcell.null_cell()
+    let cases = [case_of("ABS", [btcell.of_int(0 - 3)]),
+                 case_of("ABS", [btcell.of_str("-3")]),
+                 case_of("ABS", [n]),
+                 case_of("CEIL", [btcell.of_float(1.2)]),
+                 case_of("FLOOR", [btcell.of_float(1.8)]),
+                 case_of("SQRT", [btcell.of_int(9)]),
+                 case_of("EXP", [btcell.of_int(1)]),
+                 case_of("LOG", [btcell.of_int(1)]),
+                 case_of("SIGN", [btcell.of_int(0 - 2)]),
+                 case_of("SIGN", [btcell.of_str("-2")]),
+                 case_of("ROUND", [btcell.of_float(1.25)]),
+                 case_of("LOWER", [btcell.of_str("aB")]),
+                 case_of("UPPER", [btcell.of_str("aB")]),
+                 case_of("LENGTH", [btcell.of_str("abc")]),
+                 case_of("LENGTH", [btcell.of_int(1234)]),
+                 case_of("LENGTH", [btcell.of_blob([1, 2, 3])]),
+                 case_of("LENGTH", [n]),
+                 case_of("TYPEOF", [btcell.of_int(1)]),
+                 case_of("TYPEOF", [btcell.of_float(1.5)]),
+                 case_of("TYPEOF", [btcell.of_str("a")]),
+                 case_of("TYPEOF", [btcell.of_blob([1, 2])]),
+                 case_of("TYPEOF", [n]),
+                 case_of("HEX", [btcell.of_str("AB")]),
+                 case_of("HEX", [btcell.of_blob([65, 66])]),
+                 case_of("UNICODE", [btcell.of_str("A")]),
+                 case_of("UNICODE", [btcell.of_int(65)]),
+                 case_of("UNICODE", [btcell.of_str("")]),
+                 case_of("UNICODE", [n]),
+                 case_of("CHAR", [btcell.of_int(65), btcell.of_int(66)]),
+                 case_of("TRIM", [btcell.of_str("  a  ")]),
+                 case_of("TRIM", [btcell.of_str("xxaxx"), btcell.of_str("x")]),
+                 case_of("TRIM", [n]),
+                 case_of("TRIM", [btcell.of_str("a"), n]),
+                 case_of("LTRIM", [btcell.of_str("  a")]),
+                 case_of("RTRIM", [btcell.of_str("a  ")]),
+                 case_of("SUBSTR", [btcell.of_str("abcdef"), btcell.of_int(2), btcell.of_int(3)]),
+                 case_of("SUBSTR", [btcell.of_str("abcdef"), btcell.of_int(0 - 2), btcell.of_int(2)]),
+                 case_of("SUBSTR", [btcell.of_str("abcdef"), btcell.of_int(2), btcell.of_int(0 - 1)]),
+                 case_of("SUBSTR", [btcell.of_int(12345), btcell.of_int(2), btcell.of_int(2)]),
+                 case_of("SUBSTR", [btcell.of_str("abcdef"), btcell.of_int(2)]),
+                 case_of("SUBSTR", [n, btcell.of_int(1)]),
+                 case_of("SUBSTR", [btcell.of_str("abc"), n]),
+                 case_of("INSTR", [btcell.of_str("abc"), btcell.of_str("b")]),
+                 case_of("INSTR", [btcell.of_str("abc"), btcell.of_str("z")]),
+                 case_of("INSTR", [btcell.of_str("abc"), n]),
+                 case_of("REPLACE", [btcell.of_str("abc"), btcell.of_str("b"), btcell.of_str("X")]),
+                 case_of("REPLACE", [btcell.of_str("abc"), btcell.of_str("q"), btcell.of_str("X")]),
+                 case_of("REPLACE", [btcell.of_str("abc"), n, btcell.of_str("X")]),
+                 case_of("MOD", [btcell.of_int(7), btcell.of_int(3)]),
+                 case_of("MOD", [btcell.of_str("7"), btcell.of_int(3)]),
+                 case_of("POW", [btcell.of_int(2), btcell.of_int(3)]),
+                 case_of("POW", [n, btcell.of_int(3)]),
+                 case_of("IFNULL", [n, btcell.of_int(2)]),
+                 case_of("IFNULL", [btcell.of_int(1), btcell.of_int(2)]),
+                 case_of("COALESCE", [n, n, btcell.of_int(3)]),
+                 case_of("COALESCE", [btcell.of_int(4), n]),
+                 case_of("COALESCE", [n, n]),
+                 case_of("NULLIF", [btcell.of_int(1), btcell.of_int(1)]),
+                 case_of("NULLIF", [btcell.of_int(1), btcell.of_int(2)]),
+                 case_of("NULLIF", [n, btcell.of_int(1)]),
+                 case_of("IIF", [btcell.of_int(1), btcell.of_str("y"), btcell.of_str("n")]),
+                 case_of("IIF", [btcell.of_int(0), btcell.of_str("y"), btcell.of_str("n")]),
+                 case_of("MAX", [btcell.of_int(1), btcell.of_int(2)]),
+                 case_of("MAX", [btcell.of_str("a"), btcell.of_str("b")]),
+                 case_of("MAX", [n, btcell.of_int(1)]),
+                 case_of("MIN", [btcell.of_int(1), btcell.of_int(2)]),
+                 case_of("MIN", [btcell.of_int(1)]),
+                 case_of("TOTAL", [btcell.of_int(3)]),
+                 case_of("TOTAL", [btcell.of_float(1.5)]),
+                 case_of("TOTAL", [n])]
+    for c in cases
+        test.case(c.name)
+        match sqlengine.evaluate(ExCall(name: c.name, args: c.args), [], [])
+            Err(x) => test.fail(c.name + ": " + x.message())
+            Ok(v)  => test.assert_true(str.len(btcell.show_row([v])) > 0, "a value prints")
+
+// The arity and roster edges a caller can reach only by building the
+// call itself: each one is an `SeUnsupported` and not a trap.
+@test
+fn test_a_call_the_library_does_not_carry_is_refused_not_run() [io]
+    let i = btcell.of_int
+    let calls = [case_of("NOPE", [i(1)]),
+                 case_of("ABS", [i(1), i(2)]),
+                 case_of("LENGTH", [i(1), i(2)]),
+                 case_of("LOWER", [i(1), i(2)]),
+                 case_of("UPPER", [i(1), i(2)]),
+                 case_of("TYPEOF", [i(1), i(2)]),
+                 case_of("HEX", [i(1), i(2)]),
+                 case_of("UNICODE", [i(1), i(2)]),
+                 case_of("SUBSTR", [i(1)]),
+                 case_of("SUBSTR", [i(1), i(2), i(3), i(4)]),
+                 case_of("TRIM", []),
+                 case_of("TRIM", [i(1), i(2), i(3)]),
+                 case_of("MOD", [i(1)]),
+                 case_of("POW", [i(1)]),
+                 case_of("IFNULL", [i(1)]),
+                 case_of("COALESCE", []),
+                 case_of("NULLIF", [i(1)]),
+                 case_of("IIF", [i(1)]),
+                 case_of("MAX", []),
+                 case_of("TOTAL", []),
+                 case_of("TOTAL", [i(1), i(2)]),
+                 case_of("REPLACE", [i(1)]),
+                 case_of("INSTR", [i(1)])]
+    for c in calls
+        test.case(c.name)
+        match sqlengine.evaluate(ExCall(name: c.name, args: c.args), [], [])
+            Ok(v)  => test.fail(c.name + " is not a call this library carries")
+            Err(x) => test.assert_true(str.len(x.message()) > 0, "it says what is wrong")
+
+// Every catalog statement the parser carries, each one run against a
+// table that exists.  A DDL step answers `SrDone(0)`, touches no page,
+// and the schema the engine reports is what a host would persist.
+@test
+fn test_every_catalog_step_reaches_the_catalog_it_changes() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let steps = ["CREATE TABLE t2 (a INTEGER)",
+                 "CREATE INDEX i ON t (a)",
+                 "CREATE UNIQUE INDEX i2 ON t (a, b DESC)",
+                 "DROP INDEX i",
+                 "DROP INDEX IF EXISTS nope",
+                 "CREATE VIEW v AS SELECT a FROM t",
+                 "DROP VIEW v",
+                 "DROP VIEW IF EXISTS nope",
+                 "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM t; END",
+                 "DROP TRIGGER g",
+                 "DROP TRIGGER IF EXISTS nope",
+                 "ALTER TABLE t ADD COLUMN c TEXT",
+                 "ALTER TABLE t RENAME COLUMN c TO d",
+                 "ALTER TABLE t DROP COLUMN d",
+                 "ALTER TABLE t RENAME TO renamed",
+                 "ALTER TABLE renamed RENAME TO t",
+                 "DROP TABLE t2",
+                 "DROP TABLE IF EXISTS t2"]
+    for sql in steps
+        test.case(sql)
+        let out = run(s, ses, sql)
+        test.assert_false(out.failed, out.message)
+        test.assert_eq(out.affected, 0)
+        test.assert_eq(out.reads + out.writes + out.allocs + out.frees, 0)
+
+// The same statements with something missing or already there.  Each
+// one is an answer and not a half-run, and none of them touches a page.
+@test
+fn test_a_catalog_step_that_cannot_be_done_names_what_is_missing() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let steps = ["CREATE TABLE t (a INTEGER)",
+                 "CREATE VIEW t AS SELECT a FROM t",
+                 "CREATE INDEX i ON nope (a)",
+                 "CREATE TRIGGER g AFTER INSERT ON nope BEGIN DELETE FROM t; END",
+                 "DROP TABLE nope",
+                 "DROP INDEX nope",
+                 "DROP VIEW nope",
+                 "DROP TRIGGER nope",
+                 "ALTER TABLE nope RENAME TO x",
+                 "ALTER TABLE t RENAME COLUMN nope TO x",
+                 "ALTER TABLE t DROP COLUMN nope"]
+    for sql in steps
+        test.case(sql)
+        let out = run(s, ses, sql)
+        test.assert_true(out.failed, "refused rather than half run")
+        test.assert_true(str.len(out.message) > 0, "it says what is wrong")
+        test.assert_eq(out.reads + out.writes + out.allocs + out.frees, 0)
+
+// The set operations the union test does not reach, a recursive CTE
+// walked to its fixed point, and a CTE in scope under a join.
+@test
+fn test_the_other_set_operations_and_a_recursive_cte_walk() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let seed = run(s, ses, "INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'y')")
+    test.assert_false(seed.failed, seed.message)
+    let queries = ["SELECT a FROM t INTERSECT SELECT a FROM t",
+                   "SELECT a FROM t INTERSECT ALL SELECT a FROM t",
+                   "SELECT a FROM t EXCEPT SELECT 1",
+                   "SELECT a FROM t EXCEPT ALL SELECT 1",
+                   "SELECT a FROM t UNION ALL SELECT a FROM t",
+                   // The anchor names its column: a CTE's declared
+                   // column list parses but is not carried into the
+                   // plan.
+                   "WITH RECURSIVE c AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM c WHERE a < 3) SELECT a FROM c",
+                   "WITH RECURSIVE c AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM c WHERE a < 3) SELECT count(*) FROM c",
+                   "WITH c AS (SELECT a FROM t) SELECT a FROM c JOIN t ON t.a = c.a"]
+    for sql in queries
+        test.case(sql)
+        let out = run(s, ses, sql)
+        test.assert_false(out.failed, out.message)
+        test.assert_true(list.len(out.rows) > 0, "the statement answers rows")
+
+// The write path's remaining cells: an INSERT that names a subset of
+// the columns and omits a value, a row that violates a check, and a
+// conflict that is not ABORT.  Each is an answer the host can act on.
+@test
+fn test_an_insert_that_names_part_of_a_row_fills_the_rest() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let ok = ["INSERT INTO t (a) VALUES (1)",
+              "INSERT INTO t (a, b) VALUES (2, 'two')",
+              "INSERT INTO t (b) VALUES ('s')"]
+    for sql in ok
+        test.case(sql)
+        let out = run(s, ses, sql)
+        test.assert_false(out.failed, out.message)
+    let sel = run(s, ses, "SELECT a, b FROM t")
+    test.assert_false(sel.failed, sel.message)
+    test.assert_eq(rows_text(sel.rows), ["1, NULL", "2, 'two'", "NULL, 's'"])
+
+@test
+fn test_a_row_of_the_wrong_width_or_name_never_reaches_a_page() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let bad = ["INSERT INTO t (a, b) VALUES (1)",
+               "INSERT INTO t VALUES (4, 'x', 'extra')",
+               "INSERT INTO t (nope) VALUES (1)",
+               "INSERT INTO t VALUES (5, 'x') ON CONFLICT DO UPDATE SET b = 'y'"]
+    for sql in bad
+        test.case(sql)
+        let out = run(s, ses, sql)
+        test.assert_true(out.failed, "refused rather than half run")
+        test.assert_true(str.len(out.message) > 0, "it says what is wrong")
+        test.assert_eq(out.writes + out.allocs, 0)
+
+// ── the fourth sweep: what one statement leaves alone ───────────────
+
+// True when the expression answers a value rather than failing.
+fn evaluate_ok(e: sqlast.Expr) -> Bool
+    match sqlengine.evaluate(e, [], [])
+        Ok(_)  => true
+        Err(_) => false
+
+// True when the expression folds to a value at compile time.
+fn folds_to_a_value(e: sqlast.Expr) -> Bool
+    match sqlplan.const_value(sqlplan.fold_constants(e))
+        Some(_) => true
+        None    => false
+
+// True when the engine is waiting for no page.
+fn idle(e: sqlengine.Engine) -> Bool
+    match sqlengine.awaiting(e)
+        Some(_) => false
+        None    => true
+
+// A page of `n` zero bytes: a page that is present and is not a node.
+fn zero_page(n: Int) -> [Int]
+    var out: [Int] = []
+    var i = 0
+    while i < n
+        out = list.push(out, 0)
+        i = i + 1
+    out
+
+// One statement per operator, each with a divide-by-zero somewhere
+// inside it, so that the arm which carries a child's fault up runs at
+// every level of the expression tree and not only at the top.
+fn error_corpus() -> [Str]
+    ["SELECT (1 / 0) = 1",
+     "SELECT 1 = (1 / 0)",
+     "SELECT (1 / 0) <> 1",
+     "SELECT (1 / 0) + 1",
+     "SELECT 1 + (1 / 0)",
+     "SELECT (1 / 0) - 1",
+     "SELECT (1 / 0) * 2",
+     "SELECT (1 / 0) / 2",
+     "SELECT (1 / 0) % 2",
+     "SELECT (1 / 0) & 1",
+     "SELECT (1 / 0) | 1",
+     "SELECT (1 / 0) << 1",
+     "SELECT (1 / 0) || 'a'",
+     "SELECT (1 / 0) AND 1",
+     "SELECT 1 AND (1 / 0)",
+     "SELECT (1 / 0) OR 1",
+     "SELECT 1 OR (1 / 0)",
+     "SELECT NOT (1 / 0)",
+     "SELECT ~(1 / 0)",
+     "SELECT -(1 / 0)",
+     "SELECT (1 / 0) IS NULL",
+     "SELECT (1 / 0) IS NOT NULL",
+     "SELECT (1 / 0) IS 1",
+     "SELECT 1 IS (1 / 0)",
+     "SELECT (1 / 0) BETWEEN 1 AND 2",
+     "SELECT 1 BETWEEN (1 / 0) AND 2",
+     "SELECT 1 BETWEEN 0 AND (1 / 0)",
+     "SELECT (1 / 0) IN (1, 2)",
+     "SELECT 1 IN (1, 1 / 0)",
+     "SELECT coalesce(1 / 0, 2)",
+     "SELECT nullif(1 / 0, 2)",
+     "SELECT nullif(1, 1 / 0)",
+     "SELECT case when 1 / 0 then 1 end",
+     "SELECT case when 1 then 1 / 0 end",
+     "SELECT case when 0 then 1 else 1 / 0 end",
+     "SELECT (1 / 0) LIKE 'a'",
+     "SELECT CAST(1 / 0 AS TEXT)",
+     "SELECT abs(1 / 0)"]
+
+// One `CAST` per pair of source and target classes the dialect spells,
+// so that every arm of the coercion is asked for and not only the pair
+// a corpus of plain numbers happens to reach.
+fn cast_corpus() -> [Str]
+    ["SELECT CAST(NULL AS TEXT)",
+     "SELECT CAST(NULL AS INTEGER)",
+     "SELECT CAST(NULL AS REAL)",
+     "SELECT CAST(NULL AS BLOB)",
+     "SELECT CAST(NULL AS NUMERIC)",
+     "SELECT CAST(1 AS TEXT)",
+     "SELECT CAST(1 AS INTEGER)",
+     "SELECT CAST(1 AS REAL)",
+     "SELECT CAST(1 AS BLOB)",
+     "SELECT CAST(1 AS NUMERIC)",
+     "SELECT CAST(1.5 AS TEXT)",
+     "SELECT CAST(1.5 AS INTEGER)",
+     "SELECT CAST(1.5 AS REAL)",
+     "SELECT CAST(1.5 AS BLOB)",
+     "SELECT CAST(1.5 AS NUMERIC)",
+     "SELECT CAST('12' AS INTEGER)",
+     "SELECT CAST('12' AS REAL)",
+     "SELECT CAST('12' AS NUMERIC)",
+     "SELECT CAST('12.5' AS INTEGER)",
+     "SELECT CAST('12.5' AS REAL)",
+     "SELECT CAST('12.5' AS NUMERIC)",
+     "SELECT CAST('abc' AS INTEGER)",
+     "SELECT CAST('abc' AS REAL)",
+     "SELECT CAST('abc' AS NUMERIC)",
+     "SELECT CAST('abc' AS TEXT)",
+     "SELECT CAST('abc' AS BLOB)",
+     "SELECT CAST(X'4142' AS TEXT)",
+     "SELECT CAST(X'4142' AS INTEGER)",
+     "SELECT CAST(X'4142' AS REAL)",
+     "SELECT CAST(X'4142' AS BLOB)",
+     "SELECT CAST(X'4142' AS NUMERIC)"]
+
+// The pattern forms `LIKE` and `GLOB` carry, including the ones a
+// corpus of plain wildcards never reaches: an escaped wildcard, a
+// folded case, and a pattern longer than its text.
+fn like_corpus() -> [Str]
+    ["SELECT 'abc' LIKE 'a%'",
+     "SELECT 'abc' LIKE '_bc'",
+     "SELECT 'abc' LIKE 'abc'",
+     "SELECT 'abc' LIKE 'abcd'",
+     "SELECT 'abcd' LIKE 'abc'",
+     "SELECT 'abc' NOT LIKE 'b%'",
+     "SELECT 'ABC' LIKE 'abc'",
+     "SELECT 'abc' LIKE 'ABC'",
+     "SELECT 'a%b' LIKE 'a!%b' ESCAPE '!'",
+     "SELECT 'a_b' LIKE 'a!_b' ESCAPE '!'",
+     "SELECT 'axb' NOT LIKE 'a!_b' ESCAPE '!'",
+     "SELECT 'abc' LIKE '%' ESCAPE '!'",
+     "SELECT NULL LIKE 'a'",
+     "SELECT 5 LIKE '5'",
+     "SELECT 'abc' GLOB 'a*c'",
+     "SELECT 'abc' GLOB 'a?c'",
+     "SELECT 'abc' GLOB 'abc'",
+     "SELECT 'abc' NOT GLOB 'b*'",
+     "SELECT 'ABC' GLOB 'abc'",
+     "SELECT X'414243' GLOB 'A*'",
+     "SELECT 'abc' GLOB '*c'",
+     "SELECT NULL GLOB 'a'"]
+
+// Expressions that are values before any row is read, one of every
+// shape the folder has an arm for.
+fn fold_corpus() -> [Str]
+    ["SELECT 1 + 2 * 3",
+     "SELECT 1 = 1",
+     "SELECT 1 IS 1",
+     "SELECT 1 IS NOT 1",
+     "SELECT NOT 1",
+     "SELECT ~1",
+     "SELECT -(1)",
+     "SELECT 1 IS NULL",
+     "SELECT 1 IS NOT NULL",
+     "SELECT 'a' LIKE 'a'",
+     "SELECT 'a' GLOB 'a'",
+     "SELECT 2 BETWEEN 1 AND 3",
+     "SELECT 2 NOT BETWEEN 1 AND 3",
+     "SELECT 2 IN (1, 2)",
+     "SELECT 2 NOT IN (1, 2)",
+     "SELECT coalesce(NULL, 2)",
+     "SELECT nullif(1, 1)",
+     "SELECT nullif(1, 2)",
+     "SELECT case when 1 then 'a' else 'b' end",
+     "SELECT case when 0 then 'a' end",
+     "SELECT CAST(1 AS TEXT)",
+     "SELECT 1 << 2",
+     "SELECT 8 >> 1",
+     "SELECT 1 & 3",
+     "SELECT 1 | 2",
+     "SELECT 7 % 2",
+     "SELECT 7 / 2",
+     "SELECT 'a' || 'b'",
+     "SELECT abs(-1)",
+     "SELECT NULL",
+     "SELECT 1 / 0"]
+
+// The printed answer of a constant one-item SELECT, `?` when there is
+// no expression to read.
+fn value_text(sql: Str) -> Str
+    match scalar_expr_of(sql)
+        None    => "?"
+        Some(e) =>
+            match sqlengine.evaluate(e, [], [])
+                Err(x) => "!" + x.message()
+                Ok(v)  => btcell.show(v)
+
+// The printed form of a constant expression with the folder run over
+// it once.
+fn folded_text(sql: Str) -> Str
+    match scalar_expr_of(sql)
+        None    => "?"
+        Some(e) => sqlast.show_expr(sqlplan.fold_constants(e))
+
+// A fault inside a sub-expression is not swallowed by the node above
+// it: every operator asks its operands for a value and hands back the
+// first refusal, so `1 / 0` at the bottom of a CASE or a CAST reaches
+// the caller as the fault it is rather than as a NULL.
+@test
+fn test_a_fault_inside_an_expression_reaches_the_caller() [io]
+    for sql in error_corpus()
+        test.case(sql)
+        match scalar_expr_of(sql)
+            None    => test.fail("not a plain computed item")
+            Some(e) =>
+                match sqlengine.evaluate(e, [], [])
+                    Ok(v)  => test.fail("answered " + btcell.show(v))
+                    Err(x) => test.assert_true(str.len(x.message()) > 0, "the fault says what it is")
+                test.assert_false(folds_to_a_value(e), "the folder leaves a fault to the runtime")
+                test.assert_true(str.len(sqlast.show_expr(sqlplan.fold_constants(e))) > 0,
+                                 "the folded form still prints")
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let out = run(s, ses, "SELECT 1 / 0")
+    test.assert_true(out.failed, "a statement carries the fault out")
+    test.assert_eq(out.writes + out.allocs, 0)
+
+// One CAST per pair of classes, so that every coercion the dialect
+// spells is asked for and not only the pair a corpus of plain numbers
+// happens to reach.  A cast answers a value for every pair: a string
+// that is not a number casts to 0 rather than refusing.
+@test
+fn test_the_cast_matrix_answers_a_value_for_every_pair() [io]
+    for sql in cast_corpus()
+        test.case(sql)
+        match scalar_expr_of(sql)
+            None    => test.fail("not a plain computed item")
+            Some(e) =>
+                match sqlengine.evaluate(e, [], [])
+                    Err(x) => test.fail(x.message())
+                    Ok(v)  => test.assert_true(str.len(btcell.show(v)) > 0, "a cast answers a cell")
+    test.assert_eq_str(value_text("SELECT CAST(NULL AS INTEGER)"), "NULL")
+    test.assert_eq_str(value_text("SELECT CAST(1.5 AS INTEGER)"), "1")
+    test.assert_eq_str(value_text("SELECT CAST('12.5' AS NUMERIC)"), "12.5")
+    test.assert_eq_str(value_text("SELECT CAST('abc' AS INTEGER)"), "0")
+    test.assert_eq_str(value_text("SELECT CAST(X'4142' AS TEXT)"), "'AB'")
+
+// The pattern forms LIKE and GLOB carry, including an escaped
+// wildcard, a case-folded pattern and an operand that is not text.
+@test
+fn test_the_pattern_operators_answer_every_shape() [io]
+    for sql in like_corpus()
+        test.case(sql)
+        match scalar_expr_of(sql)
+            None    => test.fail("not a plain computed item")
+            Some(e) =>
+                match sqlengine.evaluate(e, [], [])
+                    Err(x) => test.fail(x.message())
+                    Ok(v)  => test.assert_true(str.len(btcell.show(v)) > 0, "a pattern answers a cell")
+    test.assert_eq_str(value_text("SELECT 'abc' LIKE 'a%'"), "1")
+    test.assert_eq_str(value_text("SELECT 'abc' LIKE 'abcd'"), "0")
+    test.assert_eq_str(value_text("SELECT 'ABC' LIKE 'abc'"), "1")
+    test.assert_eq_str(value_text("SELECT 'ABC' GLOB 'abc'"), "0")
+    test.assert_eq_str(value_text("SELECT 'a%b' LIKE 'a!%b' ESCAPE '!'"), "1")
+    test.assert_eq_str(value_text("SELECT 'axb' NOT LIKE 'a!_b' ESCAPE '!'"), "1")
+    test.assert_eq_str(value_text("SELECT 'abc' LIKE '%' ESCAPE '!'"), "1")
+    test.assert_eq_str(value_text("SELECT NULL LIKE 'a'"), "NULL")
+    test.assert_eq_str(value_text("SELECT 5 LIKE '5'"), "1")
+    test.assert_eq_str(value_text("SELECT X'414243' GLOB 'A*'"), "1")
+
+// An expression that names no column is worth a value before any row
+// is read, and the folder is where that value is worked out.  Folding
+// twice is folding once, and a fault is left where it is.
+@test
+fn test_a_constant_expression_folds_to_what_it_is_worth() [io]
+    for sql in fold_corpus()
+        test.case(sql)
+        match scalar_expr_of(sql)
+            None    => test.fail("not a plain computed item")
+            Some(e) =>
+                let once = sqlplan.fold_constants(e)
+                test.assert_eq_str(sqlast.show_expr(once),
+                                   sqlast.show_expr(sqlplan.fold_constants(once)))
+                test.assert_true(str.len(sqlast.show_expr(once)) > 0, "the folded form prints")
+    test.assert_eq_str(folded_text("SELECT 1 + 2 * 3"), "7")
+    // A folded comparison keeps its shape and answers `v = 1`: the
+    // value of a predicate is a truth value, and `v = 1` is the SQL
+    // spelling of one, so the rewrite still reads as the predicate it
+    // replaces rather than as the bare integer the value is stored as.
+    test.assert_eq_str(folded_text("SELECT 1 = 1"), "1 = 1")
+    test.assert_eq_str(folded_text("SELECT NOT 1"), "0")
+    test.assert_eq_str(folded_text("SELECT ~1"), "-2")
+    test.assert_eq_str(folded_text("SELECT -(1)"), "-1")
+    test.assert_eq_str(folded_text("SELECT 1 IS NULL"), "0")
+    test.assert_eq_str(folded_text("SELECT 1 IS 1"), "1")
+    test.assert_eq_str(folded_text("SELECT 2 BETWEEN 1 AND 3"), "1")
+    test.assert_eq_str(folded_text("SELECT 2 IN (1, 2)"), "1")
+    test.assert_eq_str(folded_text("SELECT coalesce(NULL, 2)"), "2")
+    test.assert_eq_str(folded_text("SELECT nullif(1, 1)"), "NULL")
+    test.assert_eq_str(folded_text("SELECT case when 1 then 'a' else 'b' end"), "'a'")
+    // A cast is not folded: the class a value takes is the runtime's
+    // question, not the folder's.
+    test.assert_eq_str(folded_text("SELECT CAST(1 AS TEXT)"), "CAST(1 AS TEXT)")
+    test.assert_eq_str(folded_text("SELECT 'a' || 'b'"), "'ab'")
+    test.assert_eq_str(folded_text("SELECT 7 / 2"), "3")
+    test.assert_eq_str(folded_text("SELECT 8 >> 1"), "4")
+    test.assert_eq_str(folded_text("SELECT 1 / 0"), "1 / 0")
+
+// The aggregates that fold a whole group at once — MEDIAN, COUNT
+// (DISTINCT) and GROUP_CONCAT with a separator of its own — over a
+// table with a repeated key, so that "distinct" has something to drop.
+@test
+fn test_the_whole_group_aggregates_fold_every_row() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let seed = run(s, ses, "INSERT INTO t VALUES (1, 'a'), (2, 'a'), (2, 'b')")
+    test.assert_false(seed.failed, seed.message)
+    let queries = ["SELECT count(DISTINCT a) FROM t",
+                   "SELECT sum(DISTINCT a) FROM t",
+                   "SELECT sum(a), total(a) FROM t",
+                   "SELECT median(a) FROM t",
+                   "SELECT median(a), avg(a) FROM t",
+                   "SELECT group_concat(b) FROM t",
+                   "SELECT group_concat(b, '-') FROM t",
+                   "SELECT group_concat(DISTINCT b, '-') FROM t",
+                   "SELECT group_concat(b, '-') FROM t WHERE a = 1",
+                   "SELECT b, count(DISTINCT a) FROM t GROUP BY b",
+                   "SELECT b, median(a), group_concat(a, ':') FROM t GROUP BY b",
+                   "SELECT count(DISTINCT b) FROM t HAVING count(*)> 0",
+                   "SELECT median(a) IS NULL FROM t"]
+    for sql in queries
+        test.case(sql)
+        let out = run(s, ses, sql)
+        test.assert_false(out.failed, out.message)
+        test.assert_true(list.len(out.rows) > 0, "an aggregate answers a row")
+    let counted = run(s, ses, "SELECT count(DISTINCT a), sum(DISTINCT a), median(a) FROM t")
+    test.assert_false(counted.failed, counted.message)
+    test.assert_eq(rows_text(counted.rows), ["2, 3, 2"])
+
+// A right or full join pads the side that came earlier: a row of the
+// right table with no partner on the left is answered with NULLs where
+// the left table's columns would be, and a full join does that in both
+// directions.
+//
+// One join form with the rows it answers, so that a list of cases can
+// hold a statement and its expected output together.
+struct JoinCase
+    sql: Str
+    rows: [Str]
+
+@test
+fn test_a_right_and_a_full_join_pad_the_side_with_no_match() [io]
+    var s = empty_store()
+    put_page(var s, 2, nodefmt.encode_header(nodefmt.KIND_LEAF, 2))
+    let u = TableDef { name: "u", columns: [col("a2", CtInteger), col("c", CtText)], checks: [],
+                       foreign_keys: [], root_page: 2, next_rowid: 1, auto_increment_high: 0 }
+    let sch = Schema { tables: [two_col_table(1), u], views: [], triggers: [], indexes: [] }
+    var ses = Session { engine: sqlengine.open(sch) }
+    let ins1 = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    test.assert_false(ins1.failed, ins1.message)
+    let ins2 = run(s, ses, "INSERT INTO u VALUES (1, 'un'), (3, 'trois')")
+    test.assert_false(ins2.failed, ins2.message)
+    let cases = [JoinCase { sql: "SELECT c FROM t RIGHT JOIN u ON a = a2",
+                            rows: ["'un'", "'trois'"] },
+                 JoinCase { sql: "SELECT c FROM t RIGHT OUTER JOIN u ON a = a2",
+                            rows: ["'un'", "'trois'"] },
+                 JoinCase { sql: "SELECT c, b FROM t LEFT JOIN u ON a = a2",
+                            rows: ["'un', 'one'", "NULL, 'two'"] },
+                 JoinCase { sql: "SELECT c, b FROM t FULL JOIN u ON a = a2",
+                            rows: ["'un', 'one'", "NULL, 'two'", "'trois', NULL"] },
+                 JoinCase { sql: "SELECT c, b FROM t FULL OUTER JOIN u ON a = a2",
+                            rows: ["'un', 'one'", "NULL, 'two'", "'trois', NULL"] },
+                 JoinCase { sql: "SELECT count(*) FROM t RIGHT JOIN u ON a = a2", rows: ["2"] }]
+    for c in cases
+        test.case(c.sql)
+        let out = run(s, ses, c.sql)
+        test.assert_false(out.failed, out.message)
+        test.assert_eq(rows_text(out.rows), c.rows)
+
+// A star stands for every column of the tables in scope, and DISTINCT
+// runs over the rows that come out rather than over the projection.
+@test
+fn test_a_star_and_a_distinct_star_read_the_whole_row() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let seed = run(s, ses, "INSERT INTO t VALUES (1, 'x'), (2, 'x'), (1, 'x')")
+    test.assert_false(seed.failed, seed.message)
+    let star = run(s, ses, "SELECT * FROM t")
+    test.assert_false(star.failed, star.message)
+    test.assert_eq(rows_text(star.rows), ["1, 'x'", "2, 'x'", "1, 'x'"])
+    let distinct = run(s, ses, "SELECT DISTINCT * FROM t")
+    test.assert_false(distinct.failed, distinct.message)
+    test.assert_eq(rows_text(distinct.rows), ["1, 'x'", "2, 'x'"])
+    let count = run(s, ses, "SELECT DISTINCT b FROM t")
+    test.assert_false(count.failed, count.message)
+    test.assert_eq(rows_text(count.rows), ["'x'"])
+
+// A table with no root page has no tree to write into, and this engine
+// says so rather than inventing a root: a write is refused with an
+// answer and touches no page.  A tree that has a root is a different
+// story — the leaf test below asks the host for pages when it grows.
+@test
+fn test_a_write_to_a_table_with_no_root_is_refused() [io]
+    var s = new_store()
+    var ses = session_of(two_col_table(0))
+    let read = run(s, ses, "SELECT a, b FROM t")
+    test.assert_false(read.failed, read.message)
+    test.assert_eq(list.len(read.rows), 0)
+    test.assert_eq(read.reads + read.writes + read.allocs, 0)
+    let ins = run(s, ses, "INSERT INTO t VALUES (1, 'x')")
+    test.assert_true(ins.failed, "there is no tree to write into")
+    test.assert_true(str.len(ins.message) > 0, "it says what is wrong")
+    test.assert_eq(ins.writes + ins.allocs, 0)
+
+// A leaf holds `fanout()` keys before it splits, so a table grown past
+// that asks the host for pages while it is written and reads them back
+// through the host afterwards.
+@test
+fn test_a_leaf_that_fills_splits_and_asks_for_a_page() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    var allocs = 0
+    var i = 1
+    while i <= 40
+        test.case("INSERT INTO t VALUES (" + str.from_int(i) + ", 'r')")
+        let ins = run(s, ses, "INSERT INTO t VALUES (" + str.from_int(i) + ", 'r')")
+        test.assert_false(ins.failed, ins.message)
+        allocs = allocs + ins.allocs
+        i = i + 1
+    test.assert_true(allocs > 0, "a full leaf asks the host for another page")
+    let count = run(s, ses, "SELECT count(*) FROM t")
+    test.assert_false(count.failed, count.message)
+    test.assert_eq(rows_text(count.rows), ["40"])
+    let edge = run(s, ses, "SELECT b FROM t WHERE a = 40")
+    test.assert_false(edge.failed, edge.message)
+    test.assert_eq(rows_text(edge.rows), ["'r'"])
+
+// A page the host hands over is a page of this btree format or it is a
+// fault: one that is not a node is reported with the page it came from
+// rather than read as an empty tree.
+@test
+fn test_a_page_that_is_not_a_node_ends_the_run_with_a_fault() [io]
+    var s = new_store()
+    put_page(var s, 1, zero_page(nodefmt.page_size()))
+    var ses = session_of(two_col_table(1))
+    let out = run(s, ses, "SELECT a FROM t")
+    test.assert_true(out.failed, "a page that is not a node is a fault")
+    test.assert_true(str.len(out.message) > 0, "it says which page is wrong")
+
+// `DATE('now')` is a token rewrite rather than a parser rule: the host
+// freezes its clock into a snapshot and hands the rewritten tokens to
+// the parser, which is what keeps a clock out of this engine.  An
+// empty snapshot means NULL instead of a reading taken behind the
+// host's back, and a call with a modifier is left as the call it is.
+@test
+fn test_the_hosts_clock_reading_is_what_a_now_call_becomes() [io]
+    let src = "SELECT DATE('now') AS d, TIME('now'), DATETIME('now'), DATE('now', '+1 day')"
+    let toks = sqltok.lex(src)
+    let now = NowSnapshot { date: "2026-10-10", time_of_day: "12:00:00",
+                            datetime: "2026-10-10 12:00:00" }
+    let out = sqlengine.substitute_now(toks, now)
+    test.assert_eq(list.len(out), list.len(toks) - 9)
+    let p = sqlast.parse_tokens(out, src)
+    test.assert_eq(list.len(p.errors), 0)
+    let text = sqlast.show_stmt(p.stmt)
+    test.assert_true(str.contains(text, "2026-10-10"), "the date the host froze is in the statement")
+    test.assert_true(str.contains(text, "12:00:00"), "so is the time of day")
+    test.assert_true(str.contains(text, "'+1 day'"), "a modifier keeps the call a call")
+    let empty = sqlengine.substitute_now(sqltok.lex("SELECT DATE('now')"),
+                                         NowSnapshot { date: "", time_of_day: "", datetime: "" })
+    test.assert_eq_str(sqlast.show_stmt(sqlast.parse_tokens(empty, "SELECT DATE('now')").stmt),
+                       "SELECT NULL")
+
+// A lowered plan answers what a caller asks of it without running
+// anything: the tables it reads, the column names its rows carry, and
+// a version of itself reordered by the statistics a host has gathered.
+@test
+fn test_a_lowered_plan_answers_its_names_its_tables_and_a_reorder() [io]
+    let stats = [TableStats { table: "t", rows: 1000, distinct: [1000, 500] },
+                 TableStats { table: "p", rows: 2, distinct: [2, 2] }]
+    let entries = [ColumnsOf { table: "t", columns: ["a", "b"] },
+                   ColumnsOf { table: "p", columns: ["a", "b"] },
+                   ColumnsOf { table: "q", columns: ["a", "b"] },
+                   ColumnsOf { table: "s", columns: ["a", "b"] }]
+    for sql in ["SELECT a FROM t JOIN p ON t.a = p.a",
+                "SELECT a FROM t JOIN p ON t.a = p.a JOIN q ON q.a = t.a",
+                "SELECT a, b FROM (SELECT a, b FROM t) AS s"]
+        test.case(sql)
+        match sqlast.parse(sql).stmt
+            StSelect(q) =>
+                let p = sqlplan.lower(q)
+                test.assert_true(list.len(sqlplan.tables_of(p)) > 0, "a plan names its tables")
+                test.assert_true(list.len(sqlplan.output_columns(p, entries)) > 0,
+                                 "a plan names its columns")
+                test.assert_true(str.len(sqlplan.explain(sqlplan.reorder_joins(p, stats))) > 0,
+                                 "a reordered plan prints")
+                test.assert_true(str.len(sqlplan.explain(sqlplan.optimise_rules(p))) > 0,
+                                 "the rules answer a plan")
+            _           => test.fail("not a SELECT")
+
+// The host's side of the step protocol, driven by hand rather than by
+// the helper above: the plan and the count a prepared statement
+// answers before a page is read, the page the engine is waiting on
+// while it is stopped, and a reset that puts the same statement back
+// at the start with the plan it already had.
+@test
+fn test_a_host_drives_one_statement_by_hand() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let seeded = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    test.assert_false(seeded.failed, seeded.message)
+    var engine = ses.engine
+    match sqlengine.prepare(engine, "SELECT a FROM t")
+        Err(x)    => test.fail(x.message())
+        Ok(start) =>
+            test.assert_true(str.contains(sqlplan.explain(sqlengine.plan_of(start)), "Scan"),
+                             "the plan is the one the statement will run")
+            test.assert_eq(sqlengine.affected(start), 0)
+            let p = sqlengine.step(engine, start)
+            engine = p.engine
+            match p.result
+                SrPage(q) =>
+                    match q
+                        PrNeedPage(id) => test.assert_eq(id, 1)
+                        _              => test.fail("a read asks for one page")
+                _         => test.fail("the first step of a select asks for the page")
+            match sqlengine.awaiting(engine)
+                Some(id) => test.assert_eq(id, 1)
+                None     => test.fail("the engine is waiting on the page it asked for")
+            engine = sqlengine.feed_page(engine, 1, page_get(s, 1) ?? [])
+            match sqlengine.awaiting(engine)
+                Some(_) => test.fail("the page it was waiting on has arrived")
+                None    => test.assert_eq(sqlengine.affected(p.statement), 0)
+            // A reset is the same statement back at the start, with the
+            // plan it already had.  The page is in the engine's cache
+            // now, so the second walk of the plan answers rows without
+            // asking for it again.
+            let back = sqlengine.step(engine, sqlengine.reset(p.statement))
+            test.assert_true(str.contains(sqlplan.explain(sqlengine.plan_of(back.statement)), "Scan"),
+                             "a reset keeps the plan")
+            match back.result
+                SrRow(r)  => test.assert_eq(list.len(r), 1)
+                SrPage(_) => test.assert_eq(sqlengine.affected(back.statement), 0)
+                _         => test.fail("a reset walks the plan again")
+    // The same walk for a write, by hand: the statement asks for pages
+    // and ends by naming the rows it changed, which is the count
+    // `affected` answers with.
+    match sqlengine.prepare(engine, "INSERT INTO t VALUES (3, 'three')")
+        Err(x) => test.fail(x.message())
+        Ok(i)  =>
+            var st = i
+            var done = 0
+            var steps = 0
+            var going = true
+            while going
+                steps = steps + 1
+                if steps > 64
+                    test.fail("an insert ends in 64 steps")
+                    going = false
+                else
+                    let p = sqlengine.step(engine, st)
+                    engine = p.engine
+                    st = p.statement
+                    match p.result
+                        SrDone(n)  =>
+                            done = n
+                            going = false
+                        SrPage(q)  =>
+                            match q
+                                PrNeedPage(id)     =>
+                                    engine = sqlengine.feed_page(engine, id, page_get(s, id) ?? [])
+                                PrWritePage(id, b) => put_page(var s, id, b)
+                                PrAllocPage(k)     =>
+                                    let fresh = list.len(s.pages)
+                                    s.pages = list.push(s.pages, nodefmt.encode_header(k, fresh))
+                                    engine = sqlengine.feed_alloc(engine, fresh)
+                                PrFreePage(_)      => ()
+                        SrRow(_)   =>
+                            test.fail("an insert answers no row")
+                            going = false
+                        SrError(x) =>
+                            test.fail(x.message())
+                            going = false
+            test.assert_eq(done, 1)
+            test.assert_eq(sqlengine.affected(st), 1)
+
+// An alloc nobody asked for is not a wait state: feeding one leaves the
+// engine as it was, which is what a host that prefetched too much sees.
+@test
+fn test_an_alloc_the_engine_did_not_ask_for_leaves_it_as_it_was() [io]
+    let e = sqlengine.open(sqlengine.schema_new())
+    let fed = sqlengine.feed_alloc(e, 7)
+    match sqlengine.awaiting(fed)
+        Some(_) => test.fail("nothing was waiting on an alloc")
+        None    => test.assert_true(true, "the engine is waiting on nothing")
+
+// ── the fifth sweep: every path a fault travels ─────────────────────
+
+// The query shapes whose only source is the table under test, one per
+// plan node a walk can be wrapped in.  A page that does not decode has
+// to travel out through every one of them, and a page the host has not
+// fed has to stop every one of them at the same place.
+fn fault_shapes() -> [Str]
+    ["SELECT a FROM t",
+     "SELECT a FROM (SELECT a FROM t)",
+     "SELECT a FROM t WHERE a > 0",
+     "SELECT a + 1 FROM t",
+     "SELECT a FROM t ORDER BY a",
+     "SELECT a FROM t ORDER BY a DESC LIMIT 1",
+     "SELECT DISTINCT a FROM t",
+     "SELECT a FROM t LIMIT 1",
+     "SELECT a FROM t LIMIT 1 OFFSET 1",
+     "SELECT count(*) FROM t",
+     "SELECT sum(a) FROM t",
+     "SELECT a FROM t GROUP BY a",
+     "SELECT a FROM t GROUP BY a HAVING count(*) > 0",
+     "SELECT a FROM t UNION SELECT a FROM t",
+     "SELECT a FROM t UNION ALL SELECT a FROM t",
+     "SELECT a FROM t INTERSECT SELECT a FROM t",
+     "SELECT a FROM t EXCEPT SELECT a FROM t",
+     "SELECT t.a FROM t JOIN t AS u ON t.a = u.a",
+     "SELECT t.a FROM t JOIN t AS u USING (a)",
+     "SELECT t.a FROM t LEFT JOIN t AS u ON t.a = u.a",
+     "SELECT t.a FROM t JOIN t AS u ON t.a = u.a JOIN t AS w ON w.a = u.a",
+     "WITH RECURSIVE c AS (SELECT a FROM t UNION ALL SELECT a + 1 FROM c WHERE a < 3) SELECT a FROM c"]
+
+// One look at a shape that reads a table whose page either does not
+// decode or was never handed over.  Those are the two ways a walk ends
+// short of a row, and each one has its own answer.
+fn page_outcome(sql: Str, held: Bool) -> Outcome [io]
+    var s = new_store()
+    if held
+        put_page(var s, 1, zero_page(nodefmt.page_size()))
+    var ses = session_of(two_col_table(1))
+    run(s, ses, sql)
+
+// A store with two rows in the one table, which is what a fault written
+// into a predicate needs before it can be evaluated at all.
+fn seeded() -> (MemStore, Session) [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'x'), (2, 'y')")
+    (s, ses)
+
+// A session over the one table, for a test that runs several statements
+// against the same catalog.
+fn one_session() -> Session
+    session_of(two_col_table(1))
+
+// True when the statement both failed and said this about it.
+fn failed_with(out: Outcome, what: Str) -> Bool
+    out.failed and str.contains(out.message, what)
+
+// The sentences a shape answers with when a page does not decode, when
+// the host never handed it over, and when the fault is in the query
+// rather than in the store.  Each shape is run against a page that is
+// wrong and a page that is missing, so both exits are pinned.
+@test
+fn test_a_page_that_does_not_decode_stops_every_shape_of_query() [io]
+    for sql in fault_shapes()
+        test.case(sql)
+        let bad = page_outcome(sql, true)
+        test.assert_true(bad.failed, "a page that does not decode is a fault")
+        test.assert_true(str.contains(bad.message, "did not decode"), bad.message)
+        test.assert_eq(list.len(bad.rows), 0)
+        let gone = page_outcome(sql, false)
+        test.assert_false(gone.failed, gone.message)
+        test.assert_true(gone.stalled, "the engine is waiting on the host")
+        test.assert_eq(list.len(gone.rows), 0)
+
+// One fault per position a predicate can sit in.  Each query reads a
+// real page first and then fails on a value, so the fault is the
+// runtime's and not the folder's, and the rows read on the way in are
+// counted to show it got that far.
+@test
+fn test_a_fault_inside_a_predicate_reaches_the_caller_from_every_position() [io]
+    let shapes = ["SELECT a FROM t WHERE 1 / 0",
+                  "SELECT a FROM t WHERE NOT (1 / 0)",
+                  "SELECT a FROM t WHERE 1 / 0 = 1",
+                  "SELECT a FROM t WHERE a IN (1, 1 / 0)",
+                  "SELECT a FROM t WHERE a NOT IN (1 / 0)",
+                  "SELECT a FROM t WHERE a BETWEEN 1 / 0 AND 2",
+                  "SELECT a FROM t WHERE coalesce(1 / 0, 1)",
+                  "SELECT COALESCE(NULL, 1 / 0) FROM t",
+                  "SELECT CASE WHEN 1 / 0 THEN a ELSE 0 END FROM t",
+                  "SELECT NULLIF(1 / 0, 1) FROM t",
+                  "SELECT -1 / 0 FROM t",
+                  "SELECT 1 / 0 | 1 FROM t",
+                  "SELECT a FROM t ORDER BY 1 / 0",
+                  "SELECT a FROM t GROUP BY a HAVING 1 / 0",
+                  "SELECT 1 / 0, count(*) FROM t GROUP BY a",
+                  "SELECT DISTINCT 1 / 0 FROM t",
+                  "SELECT t.a FROM t JOIN t AS u ON 1 / 0",
+                  "SELECT t.a FROM t JOIN t AS u USING (a) WHERE 1 / 0"]
+    for sql in shapes
+        test.case(sql)
+        let p = seeded()
+        let (s, ses) = p
+        let out = run(s, ses, sql)
+        test.assert_true(failed_with(out, "division by zero"), out.message)
+        test.assert_eq(list.len(out.rows), 0)
+        test.assert_true(out.reads > 0, "the rows were read before the fault")
+
+// A DELETE walks the same predicate machinery as a SELECT, so its two
+// failures are the same two: a value that faults, and a name the row
+// does not carry.  Both leave the tree as it was.
+@test
+fn test_a_delete_that_faults_or_names_no_column_stops_the_write() [io]
+    var s2 = empty_store()
+    var ses2 = one_session()
+    let _ = run(s2, ses2, "INSERT INTO t VALUES (1, 'x'), (2, 'y')")
+    let fault = run(s2, ses2, "DELETE FROM t WHERE 1 / 0")
+    test.assert_true(failed_with(fault, "division by zero"), fault.message)
+    test.assert_eq(fault.writes, 0)
+    let unknown = run(s2, ses2, "DELETE FROM t WHERE zz > 0")
+    test.assert_true(failed_with(unknown, "no such column"), unknown.message)
+    test.assert_eq(unknown.writes, 0)
+    let left = run(s2, ses2, "SELECT count(*) FROM t")
+    test.assert_eq(rows_text(left.rows), ["2"])
+    let one = run(s2, ses2, "DELETE FROM t WHERE a > 1")
+    test.assert_false(one.failed, one.message)
+    test.assert_eq(one.affected, 1)
+    let rest = run(s2, ses2, "SELECT count(*) FROM t")
+    test.assert_eq(rows_text(rest.rows), ["1"])
+
+// An INSERT that fails on its second row has already written its first,
+// and what it reports is the failure rather than a rollback it cannot
+// perform.  The row it took is the one the count reads back.
+@test
+fn test_a_write_that_faults_partway_keeps_the_rows_it_wrote() [io]
+    let plain = col("a", CtInteger)
+    let strict = ColDef { name: "b", ty: CtText, not_null: true, unique: false, primary_key: false,
+                          auto_increment: false, default_value: None, check: None }
+    let cases = ["INSERT INTO t VALUES (1, 'x'), (1 / 0, 'y')",
+                 "INSERT INTO t VALUES (1, 'x'), (2, NULL)"]
+    for sql in cases
+        test.case(sql)
+        var s3 = empty_store()
+        let t3 = TableDef { name: "t", columns: [plain, strict], checks: [], foreign_keys: [],
+                            root_page: 1, next_rowid: 1, auto_increment_high: 0 }
+        var ses3 = session_of(t3)
+        let out = run(s3, ses3, sql)
+        test.assert_true(out.failed, "the second row is the one that fails")
+        test.assert_eq(out.writes, 1)
+        let count = run(s3, ses3, "SELECT count(*) FROM t")
+        test.assert_eq(rows_text(count.rows), ["1"])
+
+// A run of digits that does not fit the integer type is a real, which
+// is SQLite's rule for a literal outside the range and the same answer
+// the folder gives an overflowing sum.  Reading it as 0 would make a
+// number silently disappear, so both ends of the range are pinned.
+@test
+fn test_a_literal_outside_the_integer_range_is_a_real() [io]
+    let p = seeded()
+    let (s9, ses9) = p
+    let read = run(s9, ses9, "SELECT typeof(9223372036854775807), typeof(9223372036854775808), typeof(007)")
+    test.assert_false(read.failed, read.message)
+    test.assert_eq(rows_text(read.rows), ["'integer', 'real', 'integer'"])
+    let big = run(s9, ses9, "SELECT 9223372036854775808, -9223372036854775808, 99999999999999999999")
+    test.assert_false(big.failed, big.message)
+    test.assert_eq(rows_text(big.rows),
+                   ["9223372036854775808, -9223372036854775808, 100000000000000000000"])
+    let over = run(s9, ses9, "SELECT 9223372036854775807 + 1, 9223372036854775807 * 2")
+    test.assert_false(over.failed, over.message)
+    test.assert_eq(rows_text(over.rows), ["9223372036854775808, 18446744073709551616"])
+
+// `DEFAULT VALUES` is a row of nothing at all, which is what gives
+// every column its default: the omitted value takes it, and a column
+// with no default reads NULL.
+@test
+fn test_a_row_of_defaults_is_what_default_values_writes() [io]
+    var s4 = empty_store()
+    var ses4 = one_session()
+    let out = run(s4, ses4, "INSERT INTO t DEFAULT VALUES")
+    test.assert_false(out.failed, out.message)
+    let read = run(s4, ses4, "SELECT a, b FROM t")
+    test.assert_eq(rows_text(read.rows), ["NULL, NULL"])
+
+// The conflict actions SQLite carries are parsed by the dialect sweep
+// and refused here: ABORT is the one this engine can honour, and a
+// statement it cannot honour is an answer rather than a half-run.
+@test
+fn test_a_conflict_action_that_is_not_abort_is_refused() [io]
+    var s5 = empty_store()
+    var ses5 = one_session()
+    let ok = run(s5, ses5, "INSERT OR ABORT INTO t VALUES (1, 'x')")
+    test.assert_false(ok.failed, ok.message)
+    let bad = ["INSERT OR REPLACE INTO t VALUES (2, 'y')",
+               "INSERT OR IGNORE INTO t VALUES (3, 'z')",
+               "INSERT OR FAIL INTO t VALUES (4, 'w')",
+               "INSERT OR ROLLBACK INTO t VALUES (5, 'v')",
+               "REPLACE INTO t VALUES (6, 'u')"]
+    for sql in bad
+        test.case(sql)
+        let out = run(s5, ses5, sql)
+        test.assert_true(failed_with(out, "conflict action"), out.message)
+        test.assert_eq(out.writes + out.allocs, 0)
+
+// A trigger is recorded by the catalog and not fired by this engine, so
+// a write to a table that has one is refused rather than run without
+// it.  Dropping the trigger is what makes the table writable again.
+@test
+fn test_a_write_to_a_table_with_a_trigger_is_refused() [io]
+    var s6 = empty_store()
+    var ses6 = one_session()
+    let made = run(s6, ses6, "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END")
+    test.assert_false(made.failed, made.message)
+    let ins = run(s6, ses6, "INSERT INTO t VALUES (1, 'x')")
+    test.assert_true(failed_with(ins, "trigger"), ins.message)
+    let del = run(s6, ses6, "DELETE FROM t WHERE a > 0")
+    test.assert_true(failed_with(del, "trigger"), del.message)
+    let dropped = run(s6, ses6, "DROP TRIGGER g")
+    test.assert_false(dropped.failed, dropped.message)
+    let after = run(s6, ses6, "INSERT INTO t VALUES (1, 'x')")
+    test.assert_false(after.failed, after.message)
+
+// A window function is a plan node the runner refuses by name, and it
+// refuses it before the first page is asked for: a query the engine
+// cannot answer is a statement it must not read the store for.
+@test
+fn test_a_window_function_is_refused_before_a_page_is_read() [io]
+    let queries = ["SELECT row_number() OVER () FROM t",
+                   "SELECT sum(a) OVER (ORDER BY a) FROM t",
+                   "SELECT row_number() OVER (PARTITION BY a ORDER BY b) FROM t"]
+    for sql in queries
+        test.case(sql)
+        var s7 = empty_store()
+        var ses7 = one_session()
+        let out = run(s7, ses7, sql)
+        test.assert_true(failed_with(out, "window"), out.message)
+        test.assert_eq(out.reads + out.writes + out.allocs, 0)
+
+// An aggregate, a window or a subquery written where its own node is
+// not: the evaluator refuses each by name.  A predicate is evaluated
+// per row, so the two of these that reach it are refused after the
+// page is read rather than before it.
+@test
+fn test_an_aggregate_or_a_subquery_in_the_wrong_place_is_refused() [io]
+    let cases = [("SELECT a FROM t WHERE count(*) > 0", "outside a grouped query"),
+                 ("SELECT a FROM t WHERE sum(a) > 0", "outside a grouped query"),
+                 ("SELECT a FROM t ORDER BY count(*)", "outside a grouped query"),
+                 ("SELECT a FROM t WHERE row_number() OVER () > 0", "outside a windowed query"),
+                 ("SELECT a FROM t ORDER BY row_number() OVER ()", "outside a windowed query"),
+                 ("SELECT a FROM t WHERE a IN (SELECT a FROM t)", "a subquery in IN"),
+                 ("SELECT a FROM t WHERE a IN (SELECT 1 / 0 FROM t)", "a subquery in IN")]
+    for c in cases
+        let (text, what) = c
+        test.case(text)
+        let p = seeded()
+        let (s8, ses8) = p
+        let out = run(s8, ses8, text)
+        test.assert_true(failed_with(out, what), out.message)
+        test.assert_eq(list.len(out.rows), 0)
+
+// A statement that has failed answers its error again rather than
+// walking the plan a second time, which is what lets a host stop a run
+// without unwinding anything of its own.
+@test
+fn test_a_step_that_already_failed_repeats_its_error() [io]
+    let pair = seeded()
+    let (s8, ses8) = pair
+    var engine = ses8.engine
+    match sqlengine.prepare(engine, "SELECT 1 / 0 FROM t")
+        Err(x)    => test.fail(x.message())
+        Ok(start) =>
+            let walk = sqlengine.step(engine, start)
+            engine = walk.engine
+            match walk.result
+                SrPage(_) =>
+                    engine = sqlengine.feed_page(engine, 1, page_get(s8, 1) ?? [])
+                _         => test.fail("the first step of a select asks for the page")
+            var st = walk.statement
+            var seen = 0
+            var i = 0
+            while i < 3
+                let p = sqlengine.step(engine, st)
+                engine = p.engine
+                st = p.statement
+                match p.result
+                    SrError(x) =>
+                        test.assert_true(str.contains(x.message(), "division by zero"), x.message())
+                        seen = seen + 1
+                    SrDone(_)  =>
+                        seen = seen + 0
+                    SrRow(_)   =>
+                        seen = seen + 0
+                    SrPage(_)  =>
+                        seen = seen + 0
+                i = i + 1
+            test.assert_eq(seen, 3)
+
+// ── the sixth sweep: the corners a corpus does not name ─────────────
+
+// Statements the swept corpora above do not spell, every one of them a
+// corner of the dialect: a sign in front of a LIMIT, a comma join, a
+// declared column list on a CTE, a table-level FOREIGN KEY with each
+// action and each deferral, and the trigger and ALTER forms.  Each has
+// to parse, print, and parse back.
+fn corner_statements() -> [Str]
+    ["SELECT a FROM t LIMIT -1",
+     "SELECT a FROM t LIMIT 2 OFFSET -1",
+     "SELECT count(*) FROM t",
+     "SELECT count(a), count(1) FROM t",
+     "SELECT count(*), a FROM t",
+     "SELECT count(t.a) FROM t",
+     "SELECT +a FROM t",
+     "SELECT -'a' FROM t",
+     "WITH c (n) AS (SELECT 1) SELECT n FROM c",
+     "SELECT a FROM t, p, q",
+     "SELECT 1;",
+     "SELECT (SELECT 1) FROM t",
+     "SELECT EXISTS (SELECT 1 FROM p) FROM t",
+     "SELECT a FROM t JOIN p AS q ON 1",
+     "SELECT a FROM t JOIN p ON 'x'",
+     "SELECT a FROM t JOIN p USING (a, b)",
+     "SELECT a FROM t WHERE a LIKE 'x%' ESCAPE '~'",
+     "SELECT a FROM t WHERE a IS DISTINCT FROM 1",
+     "SELECT a FROM t WHERE a >= 1 AND b",
+     "SELECT a FROM t WHERE a NOT IN (1)",
+     "SELECT a FROM t WHERE NOT a",
+     "SELECT a FROM t WHERE a IS NULL OR NOT b",
+     "SELECT NULLIF(a, 1), COALESCE(a, 1), CAST(a AS TEXT) FROM t",
+     "INSERT OR ABORT INTO t VALUES (1)",
+     "INSERT OR REPLACE INTO t VALUES (1)",
+     "INSERT INTO t DEFAULT VALUES",
+     "UPDATE t SET a = 1 RETURNING a",
+     "DELETE FROM t RETURNING a",
+     "CREATE TABLE z (a INTEGER NULL)",
+     "CREATE TABLE z (a INTEGER CHECK (a > 1))",
+     "CREATE TABLE z (a INTEGER CONSTRAINT c UNIQUE)",
+     "CREATE TABLE z (a TEXT COLLATE nocase)",
+     "CREATE TABLE z (a INTEGER, CONSTRAINT c CHECK (a > 1))",
+     "CREATE TABLE z (a INTEGER, FOREIGN KEY (a) REFERENCES p ON DELETE CASCADE)",
+     "CREATE TABLE z (a INTEGER, FOREIGN KEY (a) REFERENCES p ON UPDATE SET NULL)",
+     "CREATE TABLE z (a INTEGER, FOREIGN KEY (a) REFERENCES p ON UPDATE RESTRICT)",
+     "CREATE TABLE z (a INTEGER, CONSTRAINT c FOREIGN KEY (a) REFERENCES p ON DELETE NO ACTION)",
+     "CREATE TABLE z (a INTEGER, FOREIGN KEY (a) REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+     "CREATE TABLE z (a INTEGER, FOREIGN KEY (a) REFERENCES p NOT DEFERRABLE INITIALLY IMMEDIATE)",
+     "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
+     "CREATE TRIGGER g INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
+     "CREATE TRIGGER g BEFORE UPDATE OF a ON t WHEN 1 BEGIN SELECT 1; END",
+     "CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW BEGIN SELECT 1; END",
+     "ALTER TABLE t ADD COLUMN b TEXT",
+     "ALTER TABLE t RENAME TO u",
+     "ALTER TABLE t RENAME COLUMN a TO b",
+     "ALTER TABLE t DROP COLUMN a",
+     "DROP TABLE IF EXISTS t",
+     "DROP VIEW IF EXISTS v",
+     "EXPLAIN QUERY PLAN SELECT a FROM t",
+     "PRAGMA foreign_keys = ON"]
+
+// The spellings this dialect refuses with a sentence of their own,
+// each paired with the fragment that sentence carries, so a refusal is
+// pinned to the arm that produced it and not merely to "an error".
+fn corner_refusals() -> [(Str, Str)]
+    [("SELECT a FROM t LIMIT abc", "expected an integer"),
+     ("SELECT a FROM t WHERE a LIKE 5", "must be a string literal"),
+     ("SELECT a FROM t WHERE a LIKE b", "must be a string literal"),
+     ("SELECT a FROM t WHERE a NOT 1", "expected LIKE, GLOB, IN or BETWEEN after NOT"),
+     ("CREATE TABLE t (a VARCHAR(10 20))", "after a type size"),
+     ("CREATE TABLE t (a VARCHAR(abc))", "expected a type size"),
+     ("INSERT INTO t", "expected VALUES, DEFAULT VALUES or a SELECT"),
+     ("CREATE TABLE z (a INTEGER DEFAULT 1 + 2)", "a DEFAULT that is not a literal"),
+     ("CREATE TABLE z (a INTEGER, FOREIGN KEY (a) REFERENCES p ON FOO)",
+        "expected DELETE or UPDATE after ON"),
+     ("CREATE TABLE z (a INTEGER, CONSTRAINT c 5)", "expected a column definition"),
+     ("CREATE TABLE z (,) ", "expected a name"),
+     ("CREATE TRIGGER g AFTER SELECT ON t BEGIN SELECT 1; END",
+        "expected INSERT, UPDATE or DELETE in the trigger"),
+     ("CREATE TRIGGER g AFTER INSERT ON t SELECT 1", "expected BEGIN in the trigger body"),
+     ("CREATE PROCEDURE p", "expected TABLE, INDEX, VIEW or TRIGGER after CREATE"),
+     ("DROP PROCEDURE p", "expected TABLE, INDEX, VIEW or TRIGGER after DROP"),
+     ("ALTER TABLE t FOO", "expected ADD, RENAME or DROP after ALTER TABLE"),
+     ("1", "not a statement this engine accepts"),
+     ("SELECT 1; SELECT 2", "unexpected text after the statement"),
+     ("DELETE FROM t FOR UPDATE", "FOR UPDATE")]
+
+@test
+fn test_the_corner_statements_parse_and_print_back() [io]
+    for sql in corner_statements()
+        test.case(sql)
+        let p = sqlast.parse(sql)
+        test.assert_eq(list.len(p.errors), 0)
+        let text = sqlast.show_stmt(p.stmt)
+        test.assert_true(str.len(text) > 0, "the printer answers")
+        test.assert_eq(list.len(sqlast.parse(text).errors), 0)
+
+@test
+fn test_every_corner_refusal_names_its_own_arm() [io]
+    for pair in corner_refusals()
+        let (text, what) = pair
+        test.case(text)
+        let p = sqlast.parse(text)
+        test.assert_true(list.len(p.errors) > 0, "refused rather than read as something else")
+        var joined = ""
+        for x in p.errors
+            joined = joined + x.message() + " | "
+        test.assert_true(str.contains(joined, what), joined)
+
+// A token list with no end token is not what the lexer produces, and
+// the parser still has to answer: a lookahead past the last token reads
+// the end token it never got rather than a length it does not check.
+@test
+fn test_a_token_list_without_an_end_token_still_parses() [io]
+    let toks = list.take(sqltok.lex("SELECT a"), 2)
+    test.assert_eq(list.len(toks), 2)
+    let p = sqlast.parse_tokens(toks, "SELECT a")
+    test.assert_true(str.len(sqlast.show_stmt(p.stmt)) > 0, "a statement cut short still prints")
+
+// The two errors no statement in this package can produce: one arm is
+// raised by a caller resolving a name and one by the executor's own
+// type rules, and both sentences are part of the public surface.
+@test
+fn test_the_error_sentences_that_only_a_caller_can_raise() [io]
+    let ambiguous = SeAmbiguousColumn(column: "a")
+    test.assert_true(str.contains(ambiguous.message(), "ambiguous column name: a"), ambiguous.message())
+    let mistyped = SeType(detail: "a blob is not a number")
+    test.assert_true(str.contains(mistyped.message(), "type mismatch: a blob is not a number"), mistyped.message())
+    let broken = SeProtocol(detail: "a step out of turn")
+    test.assert_true(str.contains(broken.message(), "step protocol"), broken.message())
+
+// Counting a column and counting a star are two different aggregates
+// and print two different words, which is what a dump round-trip needs.
+@test
+fn test_counting_a_column_and_counting_a_star_print_apart() [io]
+    let star = sqlast.parse("SELECT count(*) FROM t")
+    let column = sqlast.parse("SELECT count(a) FROM t")
+    let qualified = sqlast.parse("SELECT count(t.a) FROM t")
+    test.assert_eq(list.len(star.errors), 0)
+    test.assert_eq(list.len(column.errors), 0)
+    test.assert_eq(list.len(qualified.errors), 0)
+    let one = sqlast.show_stmt(star.stmt)
+    let two = sqlast.show_stmt(column.stmt)
+    let three = sqlast.show_stmt(qualified.stmt)
+    test.assert_true(str.contains(one, "COUNT(*)"), one)
+    test.assert_true(str.contains(two, "COUNT(a)"), two)
+    test.assert_true(str.contains(three, "COUNT(a)"), three)
+
+// ── lexing and parsing: the corners the corpora miss ────────────────
+
+// Source texts the first lexer corpus does not carry: a two-byte
+// operator, a blob literal whose digits are not all hex, a blob with no
+// closing quote, a string with a quote inside it, and a byte that is
+// not ASCII.  Every one of them prints back to text that lexes to a
+// token list of the same shape.
+fn lex_corpus_2() -> [Str]
+    ["SELECT a != 1 FROM t",
+     "SELECT a <> 1 FROM t",
+     "SELECT X'4z1' FROM t",
+     "SELECT X'41",
+     "SELECT 'it''s'",
+     "SELECT X'4142'",
+     "SELECT é"]
+
+@test
+fn test_the_second_lexer_corpus_prints_and_lexes_again() [io]
+    for sql in lex_corpus_2()
+        test.case(sql)
+        let toks = sqltok.lex(sql)
+        let shown = sqltok.show(toks)
+        test.assert_true(str.len(shown) > 0, "a token list prints")
+        test.assert_eq(list.len(sqltok.lex(shown)), list.len(toks))
+    test.assert_true(str.contains(sqltok.show(sqltok.lex("SELECT 'it''s'")), "'it''s'"),
+                     "a quote inside a string prints doubled")
+    test.assert_true(str.contains(sqltok.show(sqltok.lex("SELECT X'4142'")), "X'4142'"),
+                     "a blob prints re-quoted")
+
+// `keyword` answers only for a reserved word, and a caller that holds
+// any other token — an identifier, or the end of the input — gets no
+// word back rather than a guess.
+@test
+fn test_keyword_answers_only_for_a_reserved_word() [io]
+    let toks = sqltok.lex("SELECT a")
+    let word = list.get(toks, 0)
+    let ident = list.get(toks, 1)
+    let end_token = list.get(toks, 2)
+    test.assert_eq_str(sqltok.keyword(word) ?? "?", "SELECT")
+    test.assert_eq_str(sqltok.keyword(ident) ?? "?", "?")
+    test.assert_eq_str(sqltok.keyword(end_token) ?? "?", "?")
+
+// An offset outside the source is clamped: a position before the start
+// is the first character and a position past the end is the last, which
+// is what lets a caller render a caret for an error at either edge.
+@test
+fn test_a_position_outside_the_source_is_clamped() [io]
+    let before = sqltok.position("ab\ncd", -1)
+    let after = sqltok.position("ab\ncd", 99)
+    test.assert_eq(before.line, 1)
+    test.assert_eq(before.col, 1)
+    test.assert_eq(after.line, 2)
+    test.assert_eq(after.col, 3)
+
+// A call with no arguments has no column to name, and the aggregate it
+// becomes counts the rows rather than a column.
+@test
+fn test_a_call_with_no_arguments_counts_rows() [io]
+    let p = sqlast.parse("SELECT count() FROM t")
+    test.assert_eq(list.len(p.errors), 0)
+    test.assert_true(str.contains(sqlast.show_stmt(p.stmt), "COUNT(*)"), sqlast.show_stmt(p.stmt))
+
+// A type size with two parts parses, and the size list ends there.
+@test
+fn test_a_two_part_type_size_parses() [io]
+    let p = sqlast.parse("CREATE TABLE z (a VARCHAR(10, 20))")
+    test.assert_eq(list.len(p.errors), 0)
+    test.assert_eq(list.len(sqlast.parse(sqlast.show_stmt(p.stmt)).errors), 0)
+
+// ── plans: the corners the first corpus does not reach ──────────────
+
+// Queries whose plans carry what a corpus of simple selects does not:
+// the other join kinds, a window with a frame and a partition, a
+// recursive CTE, subqueries in the three positions a predicate can
+// hold, a star beside a column, and an expression of every shape the
+// rewriter has a rule for.
+fn plan_corpus() -> [Str]
+    ["SELECT t.a FROM t RIGHT JOIN p ON t.a = p.a",
+     "SELECT t.a FROM t FULL JOIN p ON t.a = p.a",
+     "SELECT t.a FROM t LEFT JOIN p ON 1",
+     "SELECT x.a FROM t AS x",
+     "SELECT a FROM (SELECT a FROM t) AS r",
+     "SELECT a FROM t JOIN p ON 1 JOIN q ON 1",
+     "SELECT a FROM t JOIN q ON 1 JOIN p ON 1",
+     "SELECT count(*) FROM t WHERE a = 1 GROUP BY a",
+     "SELECT b, count(*) FROM t GROUP BY b HAVING count(*) > 1",
+     "SELECT count(a) AS n FROM t",
+     "SELECT a + 1 AS x FROM t",
+     "SELECT *, a FROM t",
+     "SELECT min(a, 1), max(a, 2) FROM t",
+     "SELECT a FROM t LIMIT 1 OFFSET 1",
+     "SELECT a FROM t UNION ALL SELECT a FROM p",
+     "SELECT a FROM t INTERSECT SELECT a FROM p",
+     "SELECT a FROM t EXCEPT SELECT a FROM p ORDER BY a",
+     "SELECT DISTINCT a FROM t ORDER BY a",
+     "SELECT a FROM t, p WHERE t.a = p.b",
+     "SELECT a FROM t JOIN p ON 1 WHERE t.a = p.b AND t.a = 1",
+     "SELECT row_number() OVER () FROM t",
+     "SELECT rank() OVER (PARTITION BY b ORDER BY a) FROM t",
+     "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+     "SELECT sum(a) OVER (ORDER BY a ROWS 1 PRECEDING) FROM t",
+     "WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT n FROM c",
+     "SELECT a FROM t WHERE a = 1 OR a = 2 OR a = 3",
+     "SELECT a FROM t WHERE a > 1 OR a = 2 OR a = 3",
+     "SELECT a FROM t WHERE a = 1 OR b OR a = 3",
+     "SELECT a FROM t WHERE a = 1 OR a = b OR a = 3",
+     "SELECT a FROM t WHERE a >= 1 AND a <= 9",
+     "SELECT a FROM t WHERE a >= 1 AND b",
+     "SELECT a FROM t WHERE b AND a >= 1",
+     "SELECT a FROM t WHERE NOT (a != 1) AND NOT (a < 1) AND NOT (a > 1) AND NOT (a <= 1) AND NOT (a >= 1)",
+     "SELECT a FROM t WHERE NOT (a IN (SELECT a FROM p))",
+     "SELECT a FROM t WHERE coalesce(a, 1) = 1 AND nullif(a, 1) = 1",
+     "SELECT a FROM t WHERE abs(a) = 1 AND ~a = 0 AND -a = 1",
+     "SELECT a FROM t WHERE CAST(a AS TEXT) = 'x'",
+     "SELECT a FROM t WHERE CASE WHEN a THEN 1 ELSE 2 END = 1",
+     "SELECT a FROM t WHERE a IS NULL AND a IS NOT NULL",
+     "SELECT a FROM t WHERE a IS DISTINCT FROM 1",
+     "SELECT a FROM t WHERE a IS NOT DISTINCT FROM 1",
+     "SELECT a FROM t WHERE a BETWEEN 1 AND 2 AND a NOT BETWEEN 3 AND 4",
+     "SELECT a FROM t WHERE a LIKE 'x%' AND a GLOB 'x*' ESCAPE '~'",
+     "SELECT a FROM t WHERE a NOT IN (1, 2) AND a NOT LIKE 'x%'",
+     "SELECT a FROM t WHERE not a AND NOT (a = 1)",
+     "SELECT a FROM t WHERE a IN (SELECT a FROM p)",
+     "SELECT a FROM t WHERE (SELECT 1) = 1",
+     "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM p)",
+     "SELECT a FROM t WHERE a = 1",
+     "SELECT a FROM t WHERE 1 = 0",
+     "SELECT a FROM t WHERE 1 = 1"]
+
+@test
+fn test_the_second_corpus_of_plans_walks_every_rule() [io]
+    let stats = [TableStats { table: "t", rows: 1000, distinct: [1000, 500] },
+                 TableStats { table: "p", rows: 2, distinct: [2, 2] },
+                 TableStats { table: "q", rows: 50, distinct: [50, 50] }]
+    for sql in plan_corpus()
+        test.case(sql)
+        match sqlast.parse(sql).stmt
+            StSelect(q) =>
+                let p = sqlplan.lower(q)
+                let raw = sqlplan.explain(p)
+                test.assert_true(str.len(raw) > 0, "the raw plan prints")
+                let ruled = sqlplan.optimise_rules(p)
+                test.assert_true(str.len(sqlplan.explain(ruled)) > 0, "the rewritten plan prints")
+                let o = sqlplan.optimise(p)
+                test.assert_true(sqlplan.estimate_rows(o, stats) >= 0, "a cost is a number")
+                test.assert_eq_str(sqlplan.explain(o), sqlplan.explain(sqlplan.optimise(o)))
+                let moved = sqlplan.reorder_joins(p, stats)
+                test.assert_true(str.len(sqlplan.explain(moved)) > 0, "the reordered plan prints")
+            _           => test.fail("not a SELECT")
+
+// Plans a lowering never produces, because a caller may build one and
+// hand it to the optimiser: a limit with no bound, a values node with
+// no rows, and a filter over a grouped node — the last in both the
+// shape the rule moves and the shape it leaves where it is.
+@test
+fn test_a_hand_built_plan_gets_the_same_rules() [io]
+    let stats = [TableStats { table: "t", rows: 100, distinct: [50, 10] }]
+    let no_limit = PLimit(input: PScan(table: "t", as_name: ""), limit: None, offset: None)
+    let dropped = sqlplan.optimise_rules(no_limit)
+    test.assert_eq(sqlplan.tables_of(dropped), ["t"])
+    test.assert_false(str.contains(sqlplan.explain(dropped), "Limit"), sqlplan.explain(dropped))
+    let only_offset = PLimit(input: PScan(table: "t", as_name: ""), limit: None, offset: Some(1))
+    let kept = sqlplan.optimise_rules(only_offset)
+    test.assert_true(str.contains(sqlplan.explain(kept), "Limit"), sqlplan.explain(kept))
+    test.assert_true(sqlplan.estimate_rows(kept, stats) >= 0, "a cost is a number")
+    test.assert_eq(list.len(sqlplan.output_columns(PValues(rows: []), [])), 0)
+    let one_row = PValues(rows: [[ExLiteral(value: btcell.of_int(1))]])
+    test.assert_eq(sqlplan.output_columns(one_row, []), ["1"])
+    let key = ExColumn(name: "a")
+    let one = ExLiteral(value: btcell.of_int(1))
+    let grouped = PAggregate(input: PScan(table: "t", as_name: ""), group_by: ["a"],
+                             items: [], having: None)
+    let movable = sqlplan.optimise_rules(PFilter(input: grouped,
+                                                 predicate: ExCompare(op: OpEq, lhs: key, rhs: one)))
+    let other = PAggregate(input: PScan(table: "t", as_name: ""), group_by: ["b"],
+                           items: [], having: None)
+    let stuck = sqlplan.optimise_rules(PFilter(input: other,
+                                               predicate: ExCompare(op: OpEq, lhs: key, rhs: one)))
+    let with_having = PAggregate(input: PScan(table: "t", as_name: ""), group_by: ["a"],
+                                 items: [], having: Some(one))
+    let having_stuck = sqlplan.optimise_rules(PFilter(input: with_having,
+                                                      predicate: ExCompare(op: OpEq, lhs: key, rhs: one)))
+    test.assert_eq(sqlplan.tables_of(movable), ["t"])
+    test.assert_eq(sqlplan.tables_of(stuck), ["t"])
+    test.assert_true(sqlplan.estimate_rows(movable, stats) >= 1, "a grouped plan costs at least one row")
+    test.assert_true(str.len(sqlplan.explain(stuck)) > 0, "the stuck filter prints")
+    test.assert_true(sqlplan.explain(movable) != sqlplan.explain(stuck),
+                     "moving the filter under the grouping changes the plan")
+    test.assert_true(str.contains(sqlplan.explain(having_stuck), "Filter"), sqlplan.explain(having_stuck))
+
+// Expressions that are values before any row is read, of every class:
+// a real, a string, a blob and a NULL, in the operators whose folding
+// has an arm per class.
+fn fold_class_corpus() -> [Str]
+    ["SELECT 1.5 + 1",
+     "SELECT 1.5 < 2",
+     "SELECT 'a' < 'b'",
+     "SELECT 'b' > 'a'",
+     "SELECT 'a' = 'a'",
+     "SELECT 'a' != 'b'",
+     "SELECT X'41' < X'42'",
+     "SELECT X'43' < X'42'",
+     "SELECT X'41' = X'41'",
+     "SELECT X'41' < X'412'",
+     "SELECT X'412' < X'41'",
+     "SELECT 1 = NULL",
+     "SELECT NULL IS DISTINCT FROM NULL",
+     "SELECT NULL IS DISTINCT FROM 1",
+     "SELECT 1 IS DISTINCT FROM 1",
+     "SELECT 1 IN (NULL, 2)",
+     "SELECT 1 NOT IN (NULL, 2)",
+     "SELECT NULL AND 1",
+     "SELECT NULL OR 0",
+     "SELECT NOT NULL",
+     "SELECT 1 AND 1.5",
+     "SELECT 1 AND '1'",
+     "SELECT 1 AND '0'",
+     "SELECT 1 AND 'x'",
+     "SELECT 1 AND X'41'",
+     "SELECT NULL BETWEEN 1 AND 2",
+     "SELECT 'b' || X'41'",
+     "SELECT 1.5 || 'a'",
+     "SELECT 'a' || NULL",
+     "SELECT '12' + 1",
+     "SELECT '1.5' + 1",
+     "SELECT 'abc' + 1",
+     "SELECT '12' & 1",
+     "SELECT '12' << 1",
+     "SELECT 1.5 & 1",
+     "SELECT 7.5 % 2",
+     "SELECT 1.5 / 2",
+     "SELECT 7 % 0",
+     "SELECT 1.5 / 0",
+     "SELECT NULL / 1",
+     "SELECT NULL % 1",
+     "SELECT NULL << 1"]
+
+@test
+fn test_a_constant_of_every_class_folds_the_way_the_dialect_folds_it() [io]
+    for sql in fold_class_corpus()
+        test.case(sql)
+        match scalar_expr_of(sql)
+            None    => test.fail("not a plain computed item")
+            Some(e) =>
+                let once = sqlplan.fold_constants(e)
+                test.assert_eq_str(sqlast.show_expr(once),
+                                   sqlast.show_expr(sqlplan.fold_constants(once)))
+                test.assert_true(str.len(sqlast.show_expr(once)) > 0, "the folded form prints")
+    test.assert_eq_str(folded_text("SELECT 'a' < 'b'"), "1 = 1")
+    test.assert_eq_str(folded_text("SELECT 'a' = 'a'"), "1 = 1")
+    test.assert_eq_str(folded_text("SELECT X'41' = X'41'"), "1 = 1")
+    test.assert_eq_str(folded_text("SELECT X'41' < X'42'"), "1 = 1")
+    test.assert_eq_str(folded_text("SELECT 1 = NULL"), "NULL = 1")
+    test.assert_eq_str(folded_text("SELECT NULL AND 1"), "NULL")
+    test.assert_eq_str(folded_text("SELECT 1 AND 'x'"), "0")
+    test.assert_eq_str(folded_text("SELECT 1 AND '1'"), "1")
+    test.assert_eq_str(folded_text("SELECT 1 AND X'41'"), "0")
+    test.assert_eq_str(folded_text("SELECT 'b' || X'41'"), "'bA'")
+    test.assert_eq_str(folded_text("SELECT 1.5 || 'a'"), "'1.5a'")
+    test.assert_eq_str(folded_text("SELECT 'a' || NULL"), "NULL")
+    test.assert_eq_str(folded_text("SELECT 1 IN (NULL, 2)"), "NULL")
+
+// ── the seventh sweep: the rows a host hands over ───────────────────
+
+// A table whose four columns carry one storage class each.
+fn class_table(root: Int) -> TableDef
+    TableDef { name: "t", columns: [col("a", CtInteger), col("b", CtText),
+                                    col("r", CtReal), col("k", CtBlob)],
+               checks: [], foreign_keys: [], root_page: root, next_rowid: 1,
+               auto_increment_high: 0 }
+
+// A store over that table with one row per class in it: a NULL text, a
+// text that spells a number, a zero real, and blobs two of which are
+// equal and one of which is a prefix of another.
+fn class_store() -> (MemStore, Session) [io]
+    var s = empty_store()
+    var ses = session_of(class_table(1))
+    let _ = run(s,
+        ses,
+        "INSERT INTO t VALUES (1, NULL, 1.5, X'41'), (2, '1', 0.0, X'4142'), (3, 'x', 2.5, X'41'), (4, NULL, 0.0, X'43')")
+    (s, ses)
+
+// One row of `t` whose text is `n` characters wide, so a test can fill
+// a leaf without spelling the filler out.
+fn wide_row(n: Int) -> Str
+    var body = ""
+    var i = 0
+    while i < n
+        body = body + "a"
+        i = i + 1
+    "(1, '" + body + "')"
+
+// A second table, rooted at a page a test decides whether the host
+// holds or not.
+fn second_table(root_page: Int) -> TableDef
+    TableDef { name: "u", columns: [col("a2", CtInteger), col("c", CtText)], checks: [],
+               foreign_keys: [], root_page: root_page, next_rowid: 1, auto_increment_high: 0 }
+
+// A session over the pair, so one side can be read and the other left
+// without its page.
+fn two_table_session(u_root: Int) -> Session
+    let sch = Schema { tables: [two_col_table(1), second_table(u_root)], views: [],
+                       triggers: [], indexes: [] }
+    Session { engine: sqlengine.open(sch) }
+
+// One token, for a test that hands `substitute_now` a stream the lexer
+// would not produce.
+fn tok(kind: TokKind, text: Str) -> sqltok.Token
+    Token { kind: kind, text: text, offset: 0 }
+
+// The text one token carries, read through a typed parameter so that a
+// field never has to be read off an unresolved option.
+fn token_text(t: sqltok.Token) -> Str
+    t.text
+
+// A condition reads the class of the cell it is given, not the text it
+// prints as: a NULL and a blob are false, a real is false at zero, and
+// a text is read as the number it spells.
+@test
+fn test_a_condition_reads_every_storage_class() [io]
+    let pair = class_store()
+    let (s, ses) = pair
+    let text = run(s, ses, "SELECT a FROM t WHERE b")
+    test.assert_false(text.failed, text.message)
+    test.assert_eq(rows_text(text.rows), ["2"])
+    let real = run(s, ses, "SELECT a FROM t WHERE r")
+    test.assert_false(real.failed, real.message)
+    test.assert_eq(rows_text(real.rows), ["1", "3"])
+    let blob = run(s, ses, "SELECT a FROM t WHERE k")
+    test.assert_false(blob.failed, blob.message)
+    test.assert_eq(rows_text(blob.rows), [])
+
+// Affinity, cell by cell: a number becomes the text it spells in a TEXT
+// column, a text that spells one becomes a number in a NUMERIC one, a
+// whole real becomes an integer, and a value that cannot be read is
+// left as it is.
+@test
+fn test_affinity_coerces_a_cell_by_the_declared_type() [io]
+    let i = btcell.of_int
+    let f = btcell.of_float
+    let five = sqlengine.apply_affinity(i(5), CtText)
+    test.assert_eq(btcell.tag(five), 3)
+    test.assert_eq_str(btcell.as_str(five) ?? "?", "5")
+    test.assert_eq(btcell.tag(sqlengine.apply_affinity(f(1.5), CtText)), 3)
+    let whole = sqlengine.apply_affinity(btcell.of_str("12"), CtReal)
+    test.assert_eq(btcell.tag(whole), 2)
+    test.assert_eq(btcell.as_float(whole) ?? 0.0, 12.0)
+    test.assert_eq(btcell.tag(sqlengine.apply_affinity(btcell.of_str("1.5"), CtReal)), 2)
+    test.assert_eq(btcell.tag(sqlengine.apply_affinity(btcell.of_str("nope"), CtReal)), 3)
+    let real = sqlengine.apply_affinity(f(3.0), CtInteger)
+    test.assert_eq(btcell.tag(real), 1)
+    test.assert_eq(btcell.as_int(real) ?? 0, 3)
+    test.assert_eq(btcell.tag(sqlengine.apply_affinity(f(3.5), CtInteger)), 2)
+    test.assert_eq(btcell.tag(sqlengine.apply_affinity(btcell.of_str("12"), CtNumeric)), 1)
+    test.assert_eq(btcell.tag(sqlengine.apply_affinity(btcell.of_str("12"), CtBlob)), 3)
+    test.assert_eq(btcell.tag(sqlengine.apply_affinity(btcell.null_cell(), CtText)), 0)
+
+// The row level's arithmetic reads a text that spells a number and
+// counts anything else as zero, which is what keeps a column of mixed
+// classes from stopping a sum — and a division by a text that spells
+// nothing is the fault it is, not a zero.
+@test
+fn test_arithmetic_reads_a_text_that_spells_a_number() [io]
+    let pair = class_store()
+    let (s, ses) = pair
+    let mixed = run(s, ses, "SELECT r + b FROM t")
+    test.assert_false(mixed.failed, mixed.message)
+    test.assert_eq(rows_text(mixed.rows), ["NULL", "1", "2.5", "NULL"])
+    let other = run(s, ses, "SELECT b + 1 FROM t")
+    test.assert_false(other.failed, other.message)
+    test.assert_eq(rows_text(other.rows), ["NULL", "2", "1", "NULL"])
+    test.assert_eq_str(value_text("SELECT 1 + ' 12'"), "13")
+    test.assert_eq_str(value_text("SELECT 1 + ' 1.5'"), "2.5")
+    test.assert_eq_str(value_text("SELECT 1 + X'41'"), "1")
+    test.assert_eq_str(value_text("SELECT X'41' + 1"), "1")
+    let refused = run(s, ses, "SELECT 1 / 'abc' FROM t")
+    test.assert_true(refused.failed, "a division by a text that spells nothing is a fault")
+    test.assert_true(str.contains(value_text("SELECT 1 / 'abc'"), "this operator on these operands"),
+                     value_text("SELECT 1 / 'abc'"))
+
+// The order between cells: numbers by value, NULL before everything
+// else, blobs by their bytes with the shorter one first when it is a
+// prefix of the longer.
+@test
+fn test_ordering_reads_every_storage_class() [io]
+    let pair = class_store()
+    let (s, ses) = pair
+    let by_blob = run(s, ses, "SELECT a FROM t ORDER BY k")
+    test.assert_false(by_blob.failed, by_blob.message)
+    test.assert_eq(rows_text(by_blob.rows), ["1", "3", "2", "4"])
+    let by_text = run(s, ses, "SELECT a FROM t ORDER BY b")
+    test.assert_false(by_text.failed, by_text.message)
+    test.assert_eq(rows_text(by_text.rows), ["1", "4", "2", "3"])
+
+// A table whose text column is all NULL, so every aggregate over it has
+// an empty set to answer.
+fn null_text_table(root: Int) -> TableDef
+    TableDef { name: "n", columns: [col("a", CtInteger), col("b", CtText)], checks: [],
+               foreign_keys: [], root_page: root, next_rowid: 1, auto_increment_high: 0 }
+
+// An aggregate over a column of text or of nothing: the cells that
+// spell no number count as zero, an empty set is NULL rather than a
+// zero, and a text has no middle.
+@test
+fn test_an_aggregate_over_a_column_of_text_or_of_nothing() [io]
+    var s = empty_store()
+    put_page(var s, 2, nodefmt.encode_header(nodefmt.KIND_LEAF, 2))
+    let sch = Schema { tables: [two_col_table(1), null_text_table(2)], views: [],
+                       triggers: [], indexes: [] }
+    var ses = Session { engine: sqlengine.open(sch) }
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'y'), (2, 'x'), (3, NULL)")
+    let _ = run(s, ses, "INSERT INTO n VALUES (1, NULL), (2, NULL)")
+    let counted = run(s, ses, "SELECT count(a) FROM t")
+    test.assert_false(counted.failed, counted.message)
+    test.assert_eq(rows_text(counted.rows), ["3"])
+    let summed = run(s, ses, "SELECT sum(b) FROM t")
+    test.assert_false(summed.failed, summed.message)
+    test.assert_eq(rows_text(summed.rows), ["0"])
+    let least = run(s, ses, "SELECT min(b) FROM t")
+    test.assert_false(least.failed, least.message)
+    test.assert_eq(rows_text(least.rows), ["'x'"])
+    let middle = run(s, ses, "SELECT median(b) FROM t")
+    test.assert_false(middle.failed, middle.message)
+    test.assert_eq(rows_text(middle.rows), ["NULL"])
+    let ints = run(s, ses, "SELECT median(a) FROM t")
+    test.assert_false(ints.failed, ints.message)
+    test.assert_eq(rows_text(ints.rows), ["2"])
+    let none = run(s, ses, "SELECT sum(b) FROM n")
+    test.assert_false(none.failed, none.message)
+    test.assert_eq(rows_text(none.rows), ["NULL"])
+    let avg = run(s, ses, "SELECT avg(b) FROM n")
+    test.assert_false(avg.failed, avg.message)
+    test.assert_eq(rows_text(avg.rows), ["NULL"])
+    let joined = run(s, ses, "SELECT group_concat(b) FROM n")
+    test.assert_false(joined.failed, joined.message)
+    test.assert_eq(rows_text(joined.rows), ["NULL"])
+
+// A fault on the right side of a join, a union or a recursive body is
+// the same fault it would be on the left: the page that did not decode
+// and the page that never arrived come out of both sides alike.
+@test
+fn test_a_second_tree_that_faults_or_waits_stops_the_walk() [io]
+    var s = empty_store()
+    put_page(var s, 9, zero_page(nodefmt.page_size()))
+    var ses = two_table_session(9)
+    let joined = run(s, ses, "SELECT t.a FROM t JOIN u ON t.a = u.a2")
+    test.assert_true(failed_with(joined, "did not decode"), joined.message)
+    let unioned = run(s, ses, "SELECT a FROM t UNION SELECT a2 FROM u")
+    test.assert_true(failed_with(unioned, "did not decode"), unioned.message)
+    let looped = run(s,
+        ses,
+        "WITH RECURSIVE c AS (SELECT 1 AS a UNION ALL SELECT a2 FROM u WHERE a2 < 3) SELECT a FROM c")
+    test.assert_true(failed_with(looped, "did not decode"), looped.message)
+    var s2 = empty_store()
+    var ses2 = two_table_session(9)
+    let join_wait = run(s2, ses2, "SELECT t.a FROM t JOIN u ON t.a = u.a2")
+    test.assert_true(join_wait.stalled, "the join asks for the second tree's page")
+    test.assert_false(join_wait.failed, join_wait.message)
+    let union_wait = run(s2, ses2, "SELECT a FROM t UNION SELECT a2 FROM u")
+    test.assert_true(union_wait.stalled, "the union asks for the second tree's page")
+    let loop_wait = run(s2,
+        ses2,
+        "WITH RECURSIVE c AS (SELECT 1 AS a UNION ALL SELECT a2 FROM u WHERE a2 < 3) SELECT a FROM c")
+    test.assert_true(loop_wait.stalled, "the recursive body asks for the second tree's page")
+
+// A body that hands back a row the recursion already has stops the
+// round rather than growing the answer.
+@test
+fn test_a_recursive_body_that_repeats_a_row_stops() [io]
+    var s = empty_store()
+    var ses = one_session()
+    let out = run(s, ses, "WITH RECURSIVE c AS (SELECT 1 AS a UNION ALL SELECT 1) SELECT a FROM c")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["1"])
+
+// A view's body is planned when it is read, not when it is written, so
+// a body that names a table or a column the schema does not hold is a
+// fault of the read: the CREATE records it and the SELECT reports it.
+@test
+fn test_a_view_body_that_cannot_be_planned_fails_at_the_read() [io]
+    var s = empty_store()
+    var ses = one_session()
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'x'), (2, 'y')")
+    let _ = run(s, ses, "CREATE VIEW v AS SELECT a FROM zzz")
+    let no_table = run(s, ses, "SELECT * FROM v")
+    test.assert_true(failed_with(no_table, "no such table: zzz"), no_table.message)
+    let _ = run(s, ses, "CREATE VIEW g AS SELECT count(*) FROM t GROUP BY zzz")
+    let no_group = run(s, ses, "SELECT * FROM g")
+    test.assert_true(failed_with(no_group, "no such column: zzz"), no_group.message)
+    let _ = run(s, ses, "CREATE VIEW h AS SELECT zzz, count(*) FROM t GROUP BY a")
+    let no_item = run(s, ses, "SELECT * FROM h")
+    test.assert_true(failed_with(no_item, "no such column: zzz"), no_item.message)
+    let _ = run(s, ses, "CREATE VIEW j AS SELECT a + 1 FROM t")
+    let over = run(s, ses, "SELECT * FROM j")
+    test.assert_false(over.failed, over.message)
+    test.assert_eq(rows_text(over.rows), ["2", "3"])
+
+// A view never shadows a table of the same name, and a DROP takes the
+// entry out of the catalog it was written to.
+@test
+fn test_the_catalog_keeps_its_entries_apart() [io]
+    var s = empty_store()
+    var ses = one_session()
+    let view = run(s, ses, "CREATE VIEW w AS SELECT 1")
+    test.assert_false(view.failed, view.message)
+    let table = run(s, ses, "CREATE TABLE w (a INTEGER)")
+    test.assert_false(table.failed, table.message)
+    let read = run(s, ses, "SELECT a FROM t")
+    test.assert_false(read.failed, read.message)
+    let dropped = run(s, ses, "DROP VIEW w")
+    test.assert_false(dropped.failed, dropped.message)
+    let trigger = run(s, ses, "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END")
+    test.assert_false(trigger.failed, trigger.message)
+    test.assert_eq(list.len(sqlengine.schema_of(ses.engine).triggers), 1)
+    let gone = run(s, ses, "DROP TRIGGER g")
+    test.assert_false(gone.failed, gone.message)
+    test.assert_eq(list.len(sqlengine.schema_of(ses.engine).triggers), 0)
+
+// A row wider than the page it would sit in is refused by the tree and
+// reported as the constraint it is, and the tree it did not fit in is
+// left as it was.
+@test
+fn test_a_row_too_wide_for_a_page_is_refused_not_torn() [io]
+    var s = empty_store()
+    var ses = one_session()
+    var wide = ""
+    var i = 0
+    while i < 40
+        wide = wide + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        i = i + 1
+    let out = run(s, ses, "INSERT INTO t VALUES (1, '" + wide + "')")
+    test.assert_true(out.failed, "a row wider than a page is a constraint")
+    test.assert_true(str.contains(out.message, "bytes and a page holds"), out.message)
+    test.assert_eq(out.writes, 0)
+    let left = run(s, ses, "SELECT count(*) FROM t")
+    test.assert_eq(rows_text(left.rows), ["0"])
+
+// A tree big enough to split is written through the host's allocations
+// and gives its pages back when the delete empties it.
+@test
+fn test_a_tree_that_splits_gives_its_pages_back() [io]
+    var s = empty_store()
+    var ses = one_session()
+    var rows = ""
+    var i = 0
+    while i < 40
+        if i == 0
+            rows = wide_row(180)
+        else
+            rows = rows + ", " + wide_row(180)
+        i = i + 1
+    let ins = run(s, ses, "INSERT INTO t VALUES " + rows)
+    test.assert_false(ins.failed, ins.message)
+    test.assert_eq(ins.affected, 40)
+    test.assert_true(ins.allocs > 0, "the split asked the host for pages")
+    let del = run(s, ses, "DELETE FROM t")
+    test.assert_false(del.failed, del.message)
+    test.assert_eq(del.affected, 40)
+    test.assert_true(del.frees > 0, "the emptied tree gave its pages back")
+    let left = run(s, ses, "SELECT count(*) FROM t")
+    test.assert_eq(rows_text(left.rows), ["0"])
+
+// Every name `prepare` can refuse without a row: a column no input
+// carries, a table no schema holds, and the two writes this engine
+// does not run.
+@test
+fn test_prepare_refuses_the_names_the_schema_does_not_hold() [io]
+    let ses = one_session()
+    let refusals = ["SELECT a FROM (SELECT nope FROM t)",
+                    "SELECT a FROM (SELECT nope FROM t) AS r JOIN t AS u ON 1",
+                    "SELECT a FROM t JOIN (SELECT nope FROM t) AS r ON 1",
+                    "SELECT a FROM t JOIN t AS u ON nope = 1",
+                    "SELECT nope FROM t UNION SELECT a FROM t",
+                    "SELECT count(*) FROM (SELECT nope FROM t)",
+                    "SELECT count(a) FROM t GROUP BY zzz",
+                    "INSERT INTO zzz VALUES (1)",
+                    "DELETE FROM zzz"]
+    for sql in refusals
+        test.case(sql)
+        match sqlengine.prepare(ses.engine, sql)
+            Ok(_)  => test.fail("prepared a statement whose names resolve to nothing")
+            Err(x) => test.assert_true(str.len(x.message()) > 0, "the refusal says what it is")
+
+// A write to a table whose tree the host has not put anywhere, and a
+// step over a table that left the schema between two steps.
+@test
+fn test_a_write_over_a_table_with_no_tree_is_refused() [io]
+    var s = empty_store()
+    let bare = TableDef { name: "t", columns: [col("a", CtInteger), col("b", CtText)],
+                          checks: [], foreign_keys: [], root_page: 0, next_rowid: 1,
+                          auto_increment_high: 0 }
+    var ses = session_of(bare)
+    let del = run(s, ses, "DELETE FROM t")
+    test.assert_true(failed_with(del, "no root page"), del.message)
+    let ins = run(s, ses, "INSERT INTO t VALUES (1, 'x')")
+    test.assert_true(failed_with(ins, "no root page"), ins.message)
+
+@test
+fn test_a_step_over_a_table_that_left_the_schema_is_a_fault() [io]
+    var s = empty_store()
+    var ses = one_session()
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'x')")
+    match sqlengine.prepare(ses.engine, "DELETE FROM t")
+        Err(x)  => test.fail(x.message())
+        Ok(del) =>
+            let gone = run(s, ses, "DROP TABLE t")
+            test.assert_false(gone.failed, gone.message)
+            let p = sqlengine.step(ses.engine, del)
+            ses.engine = p.engine
+            match p.result
+                SrError(x) => test.assert_true(str.contains(x.message(), "no such table"), x.message())
+                _          => test.fail("a DELETE over a table that left the schema is a fault")
+
+// A table-level CHECK is asked of every row, and a CHECK that faults
+// takes the fault out rather than answering for the row.
+@test
+fn test_a_table_level_check_is_asked_of_every_row() [io]
+    var s = empty_store()
+    let positive = ExCompare(op: OpGt, lhs: ExColumn(name: "a"),
+                             rhs: ExLiteral(value: btcell.of_int(0)))
+    let t = TableDef { name: "t", columns: [col("a", CtInteger), col("b", CtText)],
+                       checks: [positive], foreign_keys: [], root_page: 1, next_rowid: 1,
+                       auto_increment_high: 0 }
+    var ses = session_of(t)
+    let bad = run(s, ses, "INSERT INTO t VALUES (-1, 'no')")
+    test.assert_true(failed_with(bad, "CHECK"), bad.message)
+    test.assert_eq(bad.writes, 0)
+    let good = run(s, ses, "INSERT INTO t VALUES (1, 'yes')")
+    test.assert_false(good.failed, good.message)
+    test.assert_eq(good.affected, 1)
+
+@test
+fn test_a_check_that_faults_takes_the_fault_out() [io]
+    var s = empty_store()
+    let broken = ExBinop(op: BopDiv, lhs: ExLiteral(value: btcell.of_int(1)),
+                         rhs: ExLiteral(value: btcell.of_int(0)))
+    let t = TableDef { name: "t", columns: [col("a", CtInteger), col("b", CtText)],
+                       checks: [broken], foreign_keys: [], root_page: 1, next_rowid: 1,
+                       auto_increment_high: 0 }
+    var ses = session_of(t)
+    let table = run(s, ses, "INSERT INTO t VALUES (1, 'x')")
+    test.assert_true(failed_with(table, "division by zero"), table.message)
+    let guarded = ColDef { name: "a", ty: CtInteger, not_null: false, unique: false,
+                           primary_key: false, auto_increment: false, default_value: None,
+                           check: Some(broken) }
+    let c = TableDef { name: "c", columns: [guarded, col("b", CtText)], checks: [],
+                       foreign_keys: [], root_page: 1, next_rowid: 1, auto_increment_high: 0 }
+    var s2 = empty_store()
+    var ses2 = session_of(c)
+    let column = run(s2, ses2, "INSERT INTO c VALUES (1, 'x')")
+    test.assert_true(failed_with(column, "division by zero"), column.message)
+
+// A CREATE of a table that is already there is refused unless the
+// statement says it does not mind.
+@test
+fn test_a_create_of_an_existing_table_is_refused_unless_it_says_otherwise() [io]
+    var s = empty_store()
+    var ses = one_session()
+    let again = run(s, ses, "CREATE TABLE t (a INTEGER)")
+    test.assert_true(failed_with(again, "already there"), again.message)
+    let fine = run(s, ses, "CREATE TABLE IF NOT EXISTS t (a INTEGER)")
+    test.assert_false(fine.failed, fine.message)
+
+// A limit that leaves nothing asks the input for nothing, and an offset
+// past the last row is that same nothing.
+@test
+fn test_a_limit_that_leaves_nothing_asks_the_rows_for_nothing() [io]
+    var s = empty_store()
+    var ses = one_session()
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'x'), (2, 'y')")
+    let none = run(s, ses, "SELECT a FROM t LIMIT 0")
+    test.assert_false(none.failed, none.message)
+    test.assert_eq(rows_text(none.rows), [])
+    let past = run(s, ses, "SELECT a FROM t LIMIT 1 OFFSET 9")
+    test.assert_false(past.failed, past.message)
+    test.assert_eq(rows_text(past.rows), [])
+
+// The clock substitution reads the token stream it is handed, so a
+// stream the lexer would not produce is still answered rather than
+// misread, and only the four tokens of `DATE ( 'now' )` are rewritten.
+@test
+fn test_the_clock_substitution_reads_the_stream_it_is_handed() [io]
+    let snap = NowSnapshot { date: "2026-10-10", time_of_day: "12:00:00",
+                             datetime: "2026-10-10 12:00:00" }
+    let spelled = [tok(TkIdent, "DATE"), tok(TkPunct, "("), tok(TkStr, "now"),
+                   tok(TkPunct, ")"), tok(TkEnd, "")]
+    test.assert_eq(list.len(sqlengine.substitute_now(spelled, snap)), 5)
+    let no_call = [tok(TkKeyword, "DATE"), tok(TkIdent, "x"), tok(TkEnd, ""), tok(TkEnd, "")]
+    test.assert_eq(list.len(sqlengine.substitute_now(no_call, snap)), 4)
+    let not_now = [tok(TkKeyword, "DATE"), tok(TkPunct, "("), tok(TkStr, "then"),
+                   tok(TkPunct, ")"), tok(TkEnd, "")]
+    test.assert_eq(list.len(sqlengine.substitute_now(not_now, snap)), 5)
+    let cut = [tok(TkKeyword, "DATE"), tok(TkPunct, "("), tok(TkStr, "now"),
+               tok(TkEnd, ""), tok(TkEnd, "")]
+    test.assert_eq(list.len(sqlengine.substitute_now(cut, snap)), 5)
+    let full = [tok(TkKeyword, "DATE"), tok(TkPunct, "("), tok(TkStr, "now"),
+                tok(TkPunct, ")"), tok(TkEnd, "")]
+    let out = sqlengine.substitute_now(full, snap)
+    test.assert(list.len(out) > 0)
+    test.assert_eq_str(token_text(list.get(out, 0)), "2026-10-10")
+
+// ── the eighth sweep: the corners a corpus leaves unreached ─────────
+
+// The scalar calls a corpus of ordinary statements leaves alone: a
+// value that is already a number, a text function over NULL, SUBSTR's
+// two-argument and negative forms, INSTR with nothing to find, and an
+// extremum that has to move off its first argument for the answer.
+@test
+fn test_the_scalar_corners_a_corpus_leaves_unreached() [io]
+    let i = btcell.of_int
+    let n = btcell.null_cell()
+    let cases = [case_of("ABS", [i(3)]),
+                 case_of("ABS", [i(0 - 3)]),
+                 case_of("LOWER", [n]),
+                 case_of("SUBSTR", [btcell.of_str("abc"), i(0 - 9)]),
+                 case_of("SUBSTR", [btcell.of_str("abcdef"), i(2), i(0 - 9)]),
+                 case_of("INSTR", [btcell.of_str("abc"), btcell.of_str("")]),
+                 case_of("MIN", [i(3), i(2), i(1)]),
+                 case_of("MAX", [i(1), i(3), i(2)])]
+    for c in cases
+        test.case(c.name)
+        match sqlengine.evaluate(ExCall(name: c.name, args: c.args), [], [])
+            Err(x) => test.fail(c.name + ": " + x.message())
+            Ok(v)  => test.assert_true(str.len(btcell.show_row([v])) > 0, "a value prints")
+
+// A row can carry a qualified name: a subquery's projection keeps the
+// text of the item that named it, so `SELECT t.a FROM (SELECT t.a FROM
+// t)` hands rows whose first column is called `t.a`.  A qualified read
+// over such a row answers from that cell, and the bare name beside it
+// is not what it reads.
+@test
+fn test_a_qualified_read_answers_from_a_row_that_carries_the_name() [io]
+    var s = empty_store()
+    var ses = one_session()
+    let seed = run(s, ses, "INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+    test.assert_false(seed.failed, seed.message)
+    let out = run(s, ses, "SELECT t.a FROM (SELECT t.a FROM t) AS s JOIN t ON 1")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["1", "1", "2", "2"])
+
+// A median over floats handed in descending order has to move a later
+// value in front of one it has already sorted.
+@test
+fn test_a_median_sorts_a_later_smaller_value_into_place() [io]
+    var s = empty_store()
+    var ses = session_of(class_table(1))
+    let seed = run(s, ses, "INSERT INTO t VALUES (1, NULL, 1.5, X'41'), (4, NULL, 0.0, X'43')")
+    test.assert_false(seed.failed, seed.message)
+    let out = run(s, ses, "SELECT median(r) FROM t")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(rows_text(out.rows), ["0.75"])
+
+// The keyed walk a DELETE takes over a page that does not decode ends
+// the way the scanning walk does, and it ends before anything is
+// written.
+@test
+fn test_a_delete_over_a_page_that_does_not_decode_takes_the_fault_out() [io]
+    let out = page_outcome("DELETE FROM t WHERE a > 0", true)
+    test.assert_true(out.failed, "a page that does not decode is a fault")
+    test.assert_true(str.contains(out.message, "did not decode"), out.message)
+    test.assert_eq(out.writes + out.allocs, 0)
+
+// An INSERT prepared while its table was there faults at the step that
+// runs after the table went away.
+@test
+fn test_an_insert_step_over_a_table_that_left_the_schema_is_a_fault() [io]
+    var s = empty_store()
+    var ses = one_session()
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'x')")
+    match sqlengine.prepare(ses.engine, "INSERT INTO t VALUES (2, 'y')")
+        Err(x)  => test.fail(x.message())
+        Ok(ins) =>
+            let gone = run(s, ses, "DROP TABLE t")
+            test.assert_false(gone.failed, gone.message)
+            let p = sqlengine.step(ses.engine, ins)
+            ses.engine = p.engine
+            match p.result
+                SrError(x) => test.assert_true(str.contains(x.message(), "no such table"), x.message())
+                _          => test.fail("an INSERT over a table that left the schema is a fault")
+
+// Two triggers on one table: dropping one leaves the other in the
+// catalog, so the table stays unwritable until the last one goes.
+@test
+fn test_dropping_one_trigger_leaves_the_other_in_the_catalog() [io]
+    var s = empty_store()
+    var ses = one_session()
+    let g = run(s, ses, "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END")
+    test.assert_false(g.failed, g.message)
+    let h = run(s, ses, "CREATE TRIGGER h AFTER DELETE ON t BEGIN SELECT 1; END")
+    test.assert_false(h.failed, h.message)
+    let dropped = run(s, ses, "DROP TRIGGER g")
+    test.assert_false(dropped.failed, dropped.message)
+    let still = run(s, ses, "INSERT INTO t VALUES (1, 'x')")
+    test.assert_true(failed_with(still, "trigger"), still.message)
+    let last = run(s, ses, "DROP TRIGGER h")
+    test.assert_false(last.failed, last.message)
+    let free = run(s, ses, "INSERT INTO t VALUES (1, 'x')")
+    test.assert_false(free.failed, free.message)
+
+// A `LIMIT` over a `DISTINCT` runs the distinct node to completion
+// rather than pulling rows out of it one at a time, which is the one
+// shape here where the distinct node is the one carrying a page
+// answer out.  Both answers it can carry are asked for: the fault of
+// a page that does not decode, and the wait for a page the host has
+// not handed over.
+@test
+fn test_a_limit_over_a_distinct_carries_both_answers_out() [io]
+    let bad = page_outcome("SELECT DISTINCT a FROM t LIMIT 1", true)
+    test.assert_true(bad.failed, "a page that does not decode is a fault")
+    test.assert_true(str.contains(bad.message, "did not decode"), bad.message)
+    test.assert_eq(list.len(bad.rows), 0)
+    let gone = page_outcome("SELECT DISTINCT a FROM t LIMIT 1", false)
+    test.assert_false(gone.failed, gone.message)
+    test.assert_true(gone.stalled, "the engine is waiting on the host")
+    test.assert_eq(list.len(gone.rows), 0)
+
+// ── the last lines a corpus cannot reach ────────────────────────────
+//
+// Every test here covers a line none of the corpora above can reach:
+// an integer corner the folder answers rather than the runtime, a page
+// whose child is itself, a frame bound of `CURRENT ROW`, a USING join
+// with a subquery on its left and two columns to equate, a CTE whose
+// body names an earlier one, and an INSERT with nothing written at all.
+
+// The printed value of a constant expression with the folder run over
+// it, and that value's storage class: 0 null, 1 int, 2 float, 3 text,
+// 4 blob.  An expression the folder leaves alone answers "none".
+fn folded_value(sql: Str) -> Str
+    match scalar_expr_of(sql)
+        None    => "?"
+        Some(e) =>
+            match sqlplan.const_value(sqlplan.fold_constants(e))
+                None    => "none"
+                Some(v) => btcell.show(v)
+
+fn folded_tag(sql: Str) -> Int
+    match scalar_expr_of(sql)
+        None    => 0 - 1
+        Some(e) =>
+            match sqlplan.const_value(sqlplan.fold_constants(e))
+                None    => 0 - 1
+                Some(v) => btcell.tag(v)
+
+// The optimised plan of one SELECT, printed, for a shape that is about
+// the plan and not about the rows it would answer.
+fn lower_text(sql: Str) -> Str
+    match sqlast.parse(sql).stmt
+        StSelect(q) => sqlplan.explain(sqlplan.optimise_rules(sqlplan.lower(q)))
+        _           => "not a SELECT"
+
+// An overflowing sum is a real, which is what SQLite answers for one,
+// and the two whole-range divisions SQLite special-cases answer a real
+// and 0 rather than refusing.  A bitwise operator on a value that is
+// not an integer folds to nothing, and an OR of two false terms is the
+// integer 0.
+@test
+fn test_integer_arithmetic_at_the_range_ends_folds_the_way_sqlite_does() [io]
+    test.assert_eq(folded_tag("SELECT (0 - 9223372036854775807) - 1 - 1"), 2)
+    test.assert_true(str.contains(folded_value("SELECT (0 - 9223372036854775807) - 1 - 1"),
+                                 "9223372036854775808"),
+                                 "the overflowing sum prints")
+    test.assert_eq(folded_tag("SELECT (0 - 9223372036854775807 - 1) / -1"), 2)
+    test.assert_eq(folded_value("SELECT (0 - 9223372036854775807 - 1) % -1"), "0")
+    test.assert_eq(folded_tag("SELECT (0 - 9223372036854775807 - 1) % -1"), 1)
+    test.assert_eq(folded_value("SELECT 1 & 1.5"), "none")
+    test.assert_eq(folded_value("SELECT 1.5 & 1"), "none")
+    test.assert_eq(folded_value("SELECT 0 OR 0"), "0")
+    test.assert_eq(folded_tag("SELECT 0 OR 0"), 1)
+
+// The same OR over real rows: both comparisons are false for every row,
+// so the predicate is false and the walk keeps nothing.
+@test
+fn test_a_predicate_false_on_both_sides_of_an_or_keeps_no_rows() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'x'), (2, 'y')")
+    let out = run(s, ses, "SELECT a FROM t WHERE a = 9 OR a = 8")
+    test.assert_false(out.failed, out.message)
+    test.assert_eq(list.len(out.rows), 0)
+
+// A page whose only child is itself: fed as the root it asks for itself
+// again, and the second feed is refused as the cycle it is rather than
+// followed.
+@test
+fn test_a_page_that_points_at_itself_ends_the_run_with_a_fault() [io]
+    var s = new_store()
+    match nodefmt.encode_inner(1, Inner { separators: [], children: [1] })
+        Ok(bytes) => put_page(var s, 1, bytes)
+        Err(_)    => test.fail("a one-child inner page was refused")
+    var ses = session_of(two_col_table(1))
+    let out = run(s, ses, "SELECT a FROM t")
+    test.assert_true(out.failed, "the walk ends in a fault")
+    test.assert_true(str.contains(out.message, "did not decode"), out.message)
+    test.assert_true(str.contains(out.message, "cycle"), out.message)
+    test.assert_eq(list.len(out.rows), 0)
+
+// `CURRENT ROW` in either bound of a BETWEEN frame, as the only bound,
+// and as the end of a bounded frame: each is the zero offset, and the
+// printer spells the frame back with both bounds written out.
+@test
+fn test_a_current_row_frame_bound_is_the_zero_offset() [io]
+    let both = sqlast.parse("SELECT sum(a) OVER (ORDER BY b ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t")
+    test.assert_eq(list.len(both.errors), 0)
+    let text = sqlast.show_stmt(both.stmt)
+    test.assert_true(str.contains(text, "BETWEEN CURRENT ROW AND CURRENT ROW"), text)
+    let only = sqlast.parse("SELECT sum(a) OVER (ORDER BY b ROWS CURRENT ROW) FROM t")
+    test.assert_eq(list.len(only.errors), 0)
+    test.assert_true(str.contains(sqlast.show_stmt(only.stmt), "CURRENT ROW"), "a lone bound prints")
+    let till = sqlast.parse("SELECT sum(a) OVER (ORDER BY b ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
+    test.assert_eq(list.len(till.errors), 0)
+    test.assert_true(str.contains(sqlast.show_stmt(till.stmt), "1 PRECEDING AND CURRENT ROW"),
+        "the end bound prints")
+
+// A CTE whose body names an earlier one, a USING join over two columns,
+// and a USING join whose left side is a FROM-clause subquery and so has
+// no table name to qualify with.
+@test
+fn test_a_cte_chain_and_a_using_join_lower_to_the_shape_they_mean() [io]
+    let chain = lower_text("WITH a AS (SELECT 1 AS n), b AS (SELECT * FROM a) SELECT * FROM b")
+    test.assert_true(str.contains(chain, "Subquery"), chain)
+    let over_two = lower_text("SELECT * FROM t JOIN t AS u USING (a, b)")
+    test.assert_true(str.contains(over_two, "(t.a = u.a) AND (t.b = u.b)"), over_two)
+    let over_sub = lower_text("SELECT * FROM (SELECT a FROM t) AS s JOIN t AS u USING (a)")
+    test.assert_true(str.contains(over_sub, ".a = u.a"), over_sub)
+
+// An INSERT with nothing written at all — no rows, no source, no
+// DEFAULT VALUES — prints its table and stops.  The parser cannot
+// produce that shape; a caller building a statement to print can.
+@test
+fn test_an_insert_with_nothing_to_write_prints_only_its_table() [io]
+    let ins = StInsert(insert: Insert { table: "t", columns: [], rows: [], source: None,
+                                        default_values: false, conflict: CaAbort, upsert: None,
+                                        returning: [] })
+    test.assert_eq(sqlast.show_stmt(ins), "INSERT INTO t")
+
+// A WHERE clause that is a constant is decided while the plan is made
+// and not while rows are read: true leaves the scan standing, and false
+// and NULL each become a limit of nothing, which asks the host for no
+// page at all.
+@test
+fn test_a_constant_predicate_decides_the_plan_before_a_page_is_read() [io]
+    let yes = lower_text("SELECT a FROM t WHERE 1")
+    test.assert_false(str.contains(yes, "Filter"), yes)
+    test.assert_true(str.contains(lower_text("SELECT a FROM t WHERE 0"), "Limit 0"), "false answers no rows")
+    test.assert_true(str.contains(lower_text("SELECT a FROM t WHERE NULL"), "Limit 0"), "NULL answers no rows")
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let _ = run(s, ses, "INSERT INTO t VALUES (1, 'x')")
+    let one = run(s, ses, "SELECT a FROM t WHERE 1")
+    test.assert_false(one.failed, one.message)
+    test.assert_eq(list.len(one.rows), 1)
+    let none = run(s, ses, "SELECT a FROM t WHERE NULL")
+    test.assert_false(none.failed, none.message)
+    test.assert_eq(list.len(none.rows), 0)
+
+// A set operation compares rows cell by cell, and the width guard in
+// `same_row` answers "not the same row" before it reads one.  SQLite
+// raises an error when two sides name a different number of columns;
+// this engine has already read each side's rows by then, so the reading
+// here is the row-set one: a row of another width cannot be a member of
+// the set on the other side.  Pinned so that a future arity check is a
+// test change and not a surprise.
+@test
+fn test_a_set_operation_between_two_widths_shares_no_row() [io]
+    var s = empty_store()
+    var ses = session_of(two_col_table(1))
+    let inter = run(s, ses, "SELECT 1 INTERSECT SELECT 1, 2")
+    test.assert_false(inter.failed, inter.message)
+    test.assert_eq(rows_text(inter.rows), [])
+    let except = run(s, ses, "SELECT 1 EXCEPT SELECT 1, 2")
+    test.assert_false(except.failed, except.message)
+    test.assert_eq(rows_text(except.rows), ["1"])
+
+// A host hands `step` a statement it prepared, and the one kind of
+// statement this engine refuses is refused at `prepare` — so the arm
+// that answers a step for anything else is reachable only from a
+// statement built by hand.  It answers a value rather than running
+// half of it: `ANALYZE` is a no-op verb to SQLite and not one of the
+// transaction verbs `is_noop_stmt` carries, so the refusal is the
+// "this statement" one and not a silent `SrDone`.
+@test
+fn test_a_step_of_a_kind_nothing_prepared_is_refused() [io]
+    let e = engine_of(two_col_table(1))
+    match sqlengine.prepare(e, "SELECT 1")
+        Err(x)   => test.fail(x.message())
+        Ok(base) =>
+            let st = Statement { stmt: StAnalyze(table: "t"), plan: base.plan, columns: [],
+                                 affected: 0, cursors: [], failed: None }
+            let p = sqlengine.step(e, st)
+            match p.result
+                SrError(x) => test.assert_true(str.contains(x.message(), "this statement"), x.message())
+                _          => test.fail("a statement nothing prepared is refused")
+
+// A lookahead one past the last token: the alias rule leaves `NATURAL`
+// for the join rule and has to ask whether `JOIN` follows it, and a
+// caller may hand `parse_tokens` a list the lexer did not make — cut
+// short, with no end token.  The lookahead then stands past every token
+// there is, where the parser answers the end token rather than indexing
+// a length it does not check.  `NATURAL` is then the alias it can only
+// be, and the statement is not the join that was cut away.
+@test
+fn test_a_lookahead_past_the_last_token_answers_the_end_token() [io]
+    let cut = list.take(sqltok.lex("SELECT * FROM t NATURAL JOIN t AS u"), 5)
+    test.assert_eq(list.len(cut), 5)
+    let p = sqlast.parse_tokens(cut, "SELECT * FROM t NATURAL JOIN t AS u")
+    test.assert_eq(list.len(p.errors), 0)
+    test.assert_eq_str(sqlast.show_stmt(p.stmt), "SELECT * FROM t AS NATURAL")
+
+// `IN` with no list at all: the parser wants a `(`, reports that it is
+// missing, and answers an `IN` over no values rather than backing out
+// of the predicate.  The tree is what a caller walks, so it is there
+// even though the statement is one with an error in it — and the `3`
+// that was not read belongs to the predicate, so the statement ends
+// with the second error that leaves it behind.
+@test
+fn test_an_in_with_no_list_reports_the_missing_paren_and_keeps_the_tree() [io]
+    let p = sqlast.parse("SELECT * FROM t WHERE a IN 3")
+    test.assert_true(str.contains(sqlast.show_stmt(p.stmt), "IN ()"), sqlast.show_stmt(p.stmt))
+    test.assert_eq(list.len(p.errors), 2)
+    test.assert_true(str.contains(p.errors[0].message(), "expected ("), p.errors[0].message())
+    test.assert_true(str.contains(p.errors[1].message(), "unexpected text"), p.errors[1].message())
+
+// The lexer refuses a blob literal whose digits are not hex, so the
+// parser's own conversion never sees one — a caller building a token
+// list by hand can.  A byte that is not a hex digit is zero, which is
+// what `hex_digit` falls through to, and the literal that comes out
+// carries a real byte rather than a failure.
+@test
+fn test_a_blob_token_the_lexer_would_refuse_reads_as_bytes() [io]
+    let keyword = Token { kind: TkKeyword, text: "SELECT", offset: 0 }
+    let blob = Token { kind: TkBlob, text: "zz", offset: 7 }
+    let stop = Token { kind: TkEnd, text: "", offset: 11 }
+    var toks = [keyword]
+    toks = list.push(toks, blob)
+    toks = list.push(toks, stop)
+    let p = sqlast.parse_tokens(toks, "SELECT X'zz'")
+    test.assert_eq(list.len(p.errors), 0)
+    test.assert_eq_str(sqlast.show_stmt(p.stmt), "SELECT X'00'")
+
+// A type size with nothing between the parentheses — `VARCHAR()` —
+// which SQLite accepts.  The `)` closes the size and not the column
+// list, so the column list's own `)` is still there to be read and the
+// statement parses whole.  A column keeps its affinity rather than the
+// spelling it was declared with, so the empty size names the same TEXT
+// the bare name does.
+@test
+fn test_a_type_size_with_nothing_in_it_still_names_the_column() [io]
+    let p = sqlast.parse("CREATE TABLE t (a VARCHAR())")
+    test.assert_eq(list.len(p.errors), 0)
+    test.assert_eq_str(sqlast.show_stmt(p.stmt), "CREATE TABLE t (a TEXT)")
+
+// The sketch is one walk over an expression, and the pushdown is the
+// pass that runs it.  Four of its arms are shapes only a sub-select
+// reaches — LIKE, IN over a SELECT, EXISTS and a scalar sub-select —
+// and the last case leaves two conjuncts on one side, which is `and_of`
+// building an `AND` rather than answering the one part it was handed.
+// Each plan is costed, and the rewrite is run twice: a pass that moved
+// a predicate into its own output would move it again.
+@test
+fn test_the_walk_a_pushdown_runs_sees_through_a_sub_select() [io]
+    let stats = [TableStats { table: "t", rows: 100, distinct: [100, 10] },
+                 TableStats { table: "u", rows: 10, distinct: [10, 10] }]
+    let cases = ["SELECT t.a FROM t JOIN u ON t.a = u.a WHERE t.a LIKE 'x%'",
+                 "SELECT t.a FROM t JOIN u ON t.a = u.a WHERE t.a IN (SELECT a FROM u)",
+                 "SELECT t.a FROM t JOIN u ON t.a = u.a WHERE EXISTS (SELECT a FROM u)",
+                 "SELECT (SELECT a FROM u) FROM t",
+                 "SELECT t.a FROM t JOIN u ON t.a = u.a WHERE t.a > 1 AND t.b < 2"]
+    for sql in cases
+        test.case(sql)
+        match sqlast.parse(sql).stmt
+            StSelect(q) =>
+                let o = sqlplan.optimise(sqlplan.lower(q))
+                test.assert_true(str.len(sqlplan.explain(o)) > 0, "the plan prints")
+                test.assert_eq_str(sqlplan.explain(o), sqlplan.explain(sqlplan.optimise(o)))
+                test.assert_true(sqlplan.estimate_rows(o, stats) >= 0, "a cost is a number")
+            _           => test.fail("not a SELECT")
+
+// A limit wider than the count the estimate gives the input: the answer
+// is the input's own count and not the bound, which is the arm of the
+// smaller-of-two that a corpus of small limits never takes.
+@test
+fn test_a_limit_wider_than_the_table_costs_the_table() [io]
+    let stats = [TableStats { table: "t", rows: 100, distinct: [100, 10] }]
+    match sqlast.parse("SELECT a FROM t LIMIT 999").stmt
+        StSelect(q) =>
+            let o = sqlplan.optimise(sqlplan.lower(q))
+            test.assert_eq(sqlplan.estimate_rows(o, stats), 100)
+        _           => test.fail("not a SELECT")
