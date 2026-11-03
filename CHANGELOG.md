@@ -4,11 +4,13 @@ Newest first.  Below `1.0.0` a breaking change bumps the **minor**
 number and a compatible one the **patch**; see [Version numbers in the
 Orbit package registry](https://novo-lang.org/docs/registry/semver.html).
 
-## Unreleased
+## 0.1.0 — 2026-11-03
 
 ### Changed
 
 - Internal: ladders rewritten as match. The SQL scanner, the parser's keyword and punctuation dispatch, the expression evaluator and the cell ordering read as one match on the byte, the word, the enum or the storage class, and a failed step is propagated with `!`. The column lookup and the first-matching-row search answer an optional. No public signature or behaviour changed.
+
+This release requires novo 0.23.0 or later.
 
 ## 0.1.0 — 2026-10-10
 
@@ -55,6 +57,10 @@ consumer of 0.0.6 compiles against this release as it stands.
 ### Fixed
 
 - **Expression nesting and LIKE patterns are bounded.** The parser had no depth guard, so a statement of parentheses, `NOT` or unary operators nested a hundred thousand deep exhausted the stack; it now stops at 1000 levels with an `SeSyntax` error. `LIKE` and `GLOB` matched by recursive backtracking, which was exponential on `'%a%a%a%a%a%a%a%a%a%b'`; the matcher is now two cursors with no recursion, and a pattern past 50000 bytes answers `SeUnsupported`. The README states both limits.
+
+## 0.0.7 — 2026-10-25
+
+A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
 
 ## 0.0.6 — 2026-09-28
 
