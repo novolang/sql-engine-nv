@@ -883,18 +883,11 @@ fn blob_bytes(hex: Str) -> [Int]
     var out: [Int] = []
     var i = 0
     while i + 1 < str.len(hex)
-        let hi = hex_digit(str.byte_at_or(hex, i, '0'))
-        let lo = hex_digit(str.byte_at_or(hex, i + 1, '0'))
+        let hi = math.max(ascii.hex_value(str.byte_at_or(hex, i, '0')), 0)
+        let lo = math.max(ascii.hex_value(str.byte_at_or(hex, i + 1, '0')), 0)
         out = list.push(out, hi * 16 + lo)
         i = i + 2
     out
-
-fn hex_digit(b: Int) -> Int
-    match b
-        48..=57  => b - '0'
-        97..=102 => b - 'a' + 10
-        65..=70  => b - 'A' + 10
-        _        => 0
 
 // The words that open the next clause of a SELECT, or end its list.
 //

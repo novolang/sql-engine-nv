@@ -1027,13 +1027,6 @@ fn at_least_one(n: Int) -> Int
     else
         n
 
-// The smaller of two counts.
-fn smaller(a: Int, b: Int) -> Int
-    if a < b
-        a
-    else
-        b
-
 // The indent a depth is rendered at, two spaces per level.
 fn indent_of(depth: Int) -> Str
     var out = ""
@@ -1630,7 +1623,7 @@ pub fn estimate_rows(p: Plan, stats: [TableStats]) -> Int
             var rows = at_least_one(estimate_rows(input, stats))
             match limit
                 Some(n) =>
-                    rows = smaller(rows, n)
+                    rows = math.min(rows, n)
                 None    => ()
             match offset
                 Some(n) =>

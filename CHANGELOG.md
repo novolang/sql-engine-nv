@@ -4,6 +4,12 @@ Newest first.  Below `1.0.0` a breaking change bumps the **minor**
 number and a compatible one the **patch**; see [Version numbers in the
 Orbit package registry](https://novo-lang.org/docs/registry/semver.html).
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- `sqltok` calls `ascii.is_digit`, `ascii.is_ident_start` and `ascii.is_hex_digit` in place of its private `is_digit`, `is_alpha` and `hex_value`; `sqlast` calls `ascii.hex_value` in place of its private `hex_digit`; `sqlplan` calls `math.min` in place of its private `smaller`. No signature or answer changes. The `novo` floor is `>= 0.26.3`.
+
 ## 0.1.0 — 2026-11-03
 
 ### Changed

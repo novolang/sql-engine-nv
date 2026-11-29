@@ -41,24 +41,8 @@ use std.str
 fn byte_or_eof(src: Str, i: Int) -> Int
     str.byte_at_or(src, i, 0 - 1)
 
-// ASCII digit, letter or underscore.  Underscore starts a name, so it
-// belongs to both classes rather than to neither.
-fn is_digit(b: Int) -> Bool
-    b >= '0' and b <= '9'
-
-fn is_alpha(b: Int) -> Bool
-    b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b == '_'
-
 fn is_space(b: Int) -> Bool
     b == ' ' or b == '\t' or b == '\n' or b == '\r'
-
-// The value of an ASCII hex digit, or `None` for a byte that is not one.
-fn hex_value(b: Int) -> ?Int
-    match b
-        48..=57  => Some(b - '0')
-        97..=102 => Some(b - 'a' + 10)
-        65..=70  => Some(b - 'A' + 10)
-        _        => None
 
 // The two-byte operator starting at a byte pair, or `None` when the
 // pair is two separate one-byte operators.
@@ -143,7 +127,7 @@ fn err_at(src: Str, from: Int, to: Int) -> Scanned
 // The end of the identifier run starting at `i`.
 fn scan_word(src: Str, i: Int) -> Scanned
     var j = i
-    while j < str.len(src) and (is_alpha(byte_or_eof(src, j)) or is_digit(byte_or_eof(src, j)))
+    while j < str.len(src) and (ascii.is_ident_start(byte_or_eof(src, j)) or ascii.is_digit(byte_or_eof(src, j)))
         j = j + 1
     let word = str.slice(src, i, j)
     if is_reserved(str.upper(word))
@@ -156,11 +140,11 @@ fn scan_word(src: Str, i: Int) -> Scanned
 // `12.` is an integer and a dot rather than a malformed float.
 fn scan_number(src: Str, i: Int) -> Scanned
     var j = i
-    while is_digit(byte_or_eof(src, j))
+    while ascii.is_digit(byte_or_eof(src, j))
         j = j + 1
-    if byte_or_eof(src, j) == '.' and is_digit(byte_or_eof(src, j + 1))
+    if byte_or_eof(src, j) == '.' and ascii.is_digit(byte_or_eof(src, j + 1))
         j = j + 1
-        while is_digit(byte_or_eof(src, j))
+        while ascii.is_digit(byte_or_eof(src, j))
             j = j + 1
         tok_at(src, TkFloat, i, j)
     else
@@ -197,10 +181,10 @@ fn scan_blob(src: Str, i: Int) -> Scanned
     var closed = false
     var good = true
     while good and not closed and j < n
-        match (hex_value(byte_or_eof(src, j)), hex_value(byte_or_eof(src, j + 1)))
+        match (ascii.is_hex_digit(byte_or_eof(src, j)), ascii.is_hex_digit(byte_or_eof(src, j + 1)))
             _ if byte_or_eof(src, j) == '\'' =>
                 closed = true
-            (Some(_), Some(_))               =>
+            (true, true)                     =>
                 j = j + 2
             _                                =>
                 good = false
@@ -240,7 +224,7 @@ fn scan_token(src: Str, i: Int) -> Scanned
         48..=57                                     => scan_number(src, i)
         120 | 88 if byte_or_eof(src, i + 1) == '\'' => scan_blob(src, i)
         39                                          => scan_string(src, i)
-        _ if is_alpha(c)                            => scan_word(src, i)
+        _ if ascii.is_ident_start(c)                => scan_word(src, i)
         _                                           => scan_punct(src, i)
 
 // A token as SQL text.  Text and blob tokens are re-quoted, because
